@@ -61,12 +61,30 @@ framework unless both were run under equivalent conditions.
 ## Style and tone
 
 - Strict types. Pydantic at boundaries.
-- Comments explain why, especially for transaction and graph logic.
-- Developer-facing prose is plain, dry and specific.
-- No corporate filler, no em dash, no excessive badges, no fake enthusiasm.
+- Comments explain why, especially for transaction and graph logic. Casual is
+  fine where it fits; accuracy is not optional.
+- Developer-facing prose is plain, dry and specific, with the occasional bit of
+  developer slang. Write like a person who maintains the code, not like a
+  release-notes generator.
+- README voice: natural programmer language, dry humor used sparingly. It should
+  read like a README, not a landing page.
+- No corporate filler, no em dash, no excessive badges, no fake enthusiasm, no
+  emoji spam, no robotic AI phrasing.
 - Security and API docs stay literal. Humor does not belong in an error path.
 - Do not fabricate contributors, history, adoption, benchmarks or authorship.
 - Do not add an author name, organization, AI branding or promotional link.
+
+## Commits and pushing
+
+- Commit messages are lowercase, short, imperative and developer-native:
+  `fix stale dependency traversal`, not `Fixed the issue with dependencies!`
+- Commit real work. No empty, ceremonial or backdated commits.
+- Use the maintainer's configured Git identity. Do not invent an identity, add
+  AI co-author trailers or attribute work to someone who did not do it. Preserve
+  license and third-party notices the project is required to keep.
+- Push each completed and verified milestone to the private `origin`. Do not
+  force-push or rewrite published history.
+- The repository stays private unless the maintainer says otherwise.
 
 ## Ownership
 
