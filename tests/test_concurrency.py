@@ -214,3 +214,82 @@ def test_concurrent_hybrid_writes_embed_every_memory(
         conn.close()
     assert count == 64
     assert mismatched == 0
+
+
+def test_revise_does_not_hold_the_write_lock_during_embedding(tmp_path: Path) -> None:
+    from threading import Event
+
+    from engram import HashingEmbeddingProvider
+
+    class BlockingProvider:
+        model = "blocking-test"
+        dimensions = 16
+
+        def __init__(self) -> None:
+            self.inner = HashingEmbeddingProvider(dimensions=16)
+            self.started = Event()
+            self.release = Event()
+            self.calls = 0
+
+        def embed(self, texts: list[str]) -> list[tuple[float, ...]]:
+            self.calls += 1
+            if self.calls == 2:
+                self.started.set()
+                assert self.release.wait(timeout=2), "test provider was never released"
+            return [self.inner.embed([text])[0] for text in texts]
+
+    provider = BlockingProvider()
+    path = tmp_path / "lock.db"
+    with Engram(path, embedder=provider, busy_timeout_ms=250) as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "Alice deploys billing on Fridays",
+            source=Source(kind="conversation", id="s1", quote="billing"),
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                instance.revise,
+                "tenant-a",
+                memory.id,
+                MemoryPatch(content="Alice deploys billing on Mondays"),
+                source=Source(kind="conversation", id="s2", quote="Mondays"),
+            )
+            assert provider.started.wait(timeout=2)
+            # A second connection must be able to write while inference is in
+            # flight. If revise embedded inside BEGIN IMMEDIATE this would hit the
+            # busy timeout and raise StorageError.
+            with Engram(path, busy_timeout_ms=250) as other:
+                other.remember(
+                    "tenant-a",
+                    "unrelated fact",
+                    source=Source(kind="conversation", id="s3", quote="unrelated"),
+                )
+            provider.release.set()
+            assert future.result(timeout=2).version == 2
+
+
+def test_unpinned_concurrent_revisions_retry_instead_of_losing_one(
+    tmp_path: Path, source: Callable[..., Source]
+) -> None:
+    from engram import HashingEmbeddingProvider
+
+    path = tmp_path / "retry.db"
+    barrier = Barrier(2)
+    with Engram(path, embedder=HashingEmbeddingProvider(dimensions=32)) as instance:
+        memory = instance.remember("tenant-a", "initial text", source=source("initial"))
+
+        def worker(worker_id: int) -> int:
+            barrier.wait()
+            revised = instance.revise(
+                "tenant-a",
+                memory.id,
+                MemoryPatch(content=f"revision {worker_id}"),
+                source=source(f"revision {worker_id}"),
+            )
+            return revised.version
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            versions = sorted(executor.map(worker, range(2)))
+
+        assert versions == [2, 3]
+        assert instance.get("tenant-a", memory.id).version == 3

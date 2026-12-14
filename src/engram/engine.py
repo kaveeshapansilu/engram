@@ -84,6 +84,7 @@ MAX_FETCH_ROWS = 400
 RRF_CANDIDATE_FLOOR = 25
 DEFAULT_MIN_SIMILARITY = 0.0
 MAX_EMBED_BATCH = 256
+MAX_REVISION_RETRIES = 3
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,10 @@ class _ScoredMemory:
     score: float
     lexical_score: float | None = None
     semantic_score: float | None = None
+
+
+class _RevisionRace(Exception):
+    """Internal signal: the observed row version moved before the write."""
 
 
 class Engram:
@@ -308,6 +313,11 @@ class Engram:
 
         A content change requires new evidence. If ``cascade`` is true, active
         memories that depend on this one are invalidated.
+
+        Inference never runs while the write lock is held. If another writer
+        changes the row after we embed, the transaction rolls back and we retry
+        against the new version. When the caller pins ``expected_version``, losing
+        that race is their conflict, not an invitation to retry silently.
         """
         tenant = self._tenant(tenant_id)
         memory_id = self._memory_id(memory_id)
@@ -331,10 +341,8 @@ class Engram:
             else None
         )
         vector: tuple[float, ...] | None = None
-        if patched_content is not None and source is not None and self._embedder is not None:
-            # Validate state before spending a provider call, and embed outside
-            # the write transaction. The transaction below repeats these checks
-            # because another writer may have moved the row in the meantime.
+
+        for _ in range(MAX_REVISION_RETRIES):
             with self._db.read() as conn:
                 probe_row = self._fetch_memory_row(conn, tenant, memory_id)
                 if probe_row is None:
@@ -348,15 +356,67 @@ class Engram:
                     raise ConflictError(
                         f"expected version {expected_version}, found {probe.version}"
                     )
-            if patched_content != probe.content:
-                vector = self._embed_texts([patched_content])[0]
 
+            content_changes = patched_content is not None and patched_content != probe.content
+            if content_changes and source is None:
+                raise InvalidInputError("a content change needs evidence from a new source")
+            # The vector depends on the patched content, not on the row version:
+            # if a retry sees different metadata but the same text, reuse it.
+            if content_changes and self._embedder is not None and vector is None:
+                vector = self._embed_texts([cast(str, patched_content)])[0]
+
+            try:
+                return self._apply_revision(
+                    tenant=tenant,
+                    memory_id=memory_id,
+                    patch=patch,
+                    fields=fields,
+                    patched_content=patched_content,
+                    source=source,
+                    expected_version=expected_version,
+                    actor=actor,
+                    reason=reason,
+                    cascade=cascade,
+                    vector=vector,
+                    observed_version=probe.version,
+                )
+            except _RevisionRace:
+                if expected_version is not None:
+                    raise ConflictError(
+                        f"memory {memory_id!r} changed while the revision was being applied"
+                    ) from None
+                continue
+
+        raise ConflictError(
+            f"memory {memory_id!r} kept changing during {MAX_REVISION_RETRIES} revision attempts"
+        )
+
+    def _apply_revision(
+        self,
+        *,
+        tenant: str,
+        memory_id: str,
+        patch: MemoryPatch,
+        fields: set[str],
+        patched_content: str | None,
+        source: Source | None,
+        expected_version: int | None,
+        actor: str,
+        reason: str,
+        cascade: bool,
+        vector: tuple[float, ...] | None,
+        observed_version: int,
+    ) -> Memory:
         now = utc_now()
         with self._db.write() as conn:
             row = self._fetch_memory_row(conn, tenant, memory_id)
             if row is None:
                 raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
             current = self._memory_from_row(row)
+            if current.version != observed_version:
+                # Another writer got here first. Roll back and let revise() decide
+                # whether to retry or report the caller's version conflict.
+                raise _RevisionRace
             if current.status is not MemoryStatus.ACTIVE:
                 raise InvalidStateError(
                     f"memory {memory_id!r} is {current.status.value} and cannot be revised"
@@ -436,10 +496,10 @@ class Engram:
             if "content" in changed and source is None:
                 raise InvalidInputError("a content change needs evidence from a new source")
             if "content" in changed and self._embedder is not None and vector is None:
-                # Rare race: the row changed between the pre-check and this
-                # transaction. Pay the provider call here rather than store a
-                # memory whose vector is missing.
-                vector = self._embed_texts([new_content])[0]
+                # The text was unchanged when we probed and changed before this
+                # transaction. Retry with a vector for the new text; never call the
+                # provider while the write transaction is open.
+                raise _RevisionRace
 
             revised = current.model_copy(
                 update={
@@ -460,7 +520,7 @@ class Engram:
                 SET kind = ?, content = ?, content_sha256 = ?, tags = ?, tags_text = ?,
                     metadata = ?, importance = ?, confidence = ?, version = ?,
                     updated_at = ?, expires_at = ?
-                WHERE tenant_id = ? AND id = ?
+                WHERE tenant_id = ? AND id = ? AND version = ?
                 """,
                 (
                     revised.kind.value,
@@ -476,6 +536,7 @@ class Engram:
                     to_db_timestamp(revised.expires_at) if revised.expires_at else None,
                     tenant,
                     memory_id,
+                    observed_version,
                 ),
             )
             if source is not None:
