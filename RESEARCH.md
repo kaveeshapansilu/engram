@@ -181,14 +181,19 @@ These are hypotheses, not proven advantages.
 ## What is still unproven
 
 - Retrieval quality against real memory benchmarks. The current benchmark is a
-  synthetic latency and recall smoke test, not LoCoMo or LongMemEval.
+  synthetic latency and recall smoke test with a typo-labeled hybrid set. It is
+  not LoCoMo or LongMemEval.
 - Whether explicit contradiction handling is usable without an extraction layer.
   It is correct but manual.
 - How the dependency graph behaves at tens of thousands of edges. The recursive
   CTEs are cycle-safe, but they have not been load-tested at that scale.
 - Cross-process write behavior under sustained contention. There are tests for
   two instances and a busy timeout, not a soak test.
-- Semantic retrieval quality and embedding provider tradeoffs. Not implemented.
+- Paraphrase retrieval with a real embedding model. The bundled hashing provider
+  measures typo tolerance, not semantic understanding. Provider quality, cost and
+  dimension tradeoffs still need an independent evaluation.
+- Vector index economics. The exact scan is measured at small scale but not
+  compared against `sqlite-vec` or another index under the same conditions.
 - Token-budget optimization and predictive retrieval. Not implemented.
 
 ## Sources

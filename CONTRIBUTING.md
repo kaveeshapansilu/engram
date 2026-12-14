@@ -22,8 +22,14 @@ Run the synthetic benchmark if you touch retrieval or the write path:
 uv run python benchmarks/bench.py --count 2000 --queries 200
 ```
 
+The benchmark builds a lexical-only database and a hybrid database, evaluates
+exact and typo-labeled queries against both, and checks that lexical fallback on
+the hybrid database produces the same quality numbers. The typo set measures
+character overlap from the hashing embedder, not semantic understanding. Do not
+quote it as a paraphrase result.
+
 Do not commit benchmark output. Report methodology and numbers in the pull
-request. If a change makes retrieval slower, say so.
+request. If a change makes retrieval slower or the fallback drift, say so.
 
 ## What a good change looks like
 

@@ -19,7 +19,7 @@ foundation has to keep its invariants before anything is stacked on top.
 Acceptance: the test suite passes on Python 3.12 and 3.13, lint and strict type
 checks pass, and every listed operation has a test that exercises failure paths.
 
-## M1: Hybrid retrieval
+## M1: Hybrid retrieval (done)
 
 - Define a small `EmbeddingProvider` protocol. No framework lock-in.
 - Store embeddings outside the `memories` table so lexical-only databases still
@@ -31,6 +31,13 @@ checks pass, and every listed operation has a test that exercises failure paths.
   the benchmark with a labeled retrieval set.
 - Decide on a vector index based on measurements, not fashion. Exact scan first,
   `sqlite-vec` or pgvector only if the numbers demand it.
+
+Landed: `EmbeddingProvider`, `CallableEmbeddingProvider`,
+`HashingEmbeddingProvider`, a `memory_embeddings` side table keyed by model and
+content hash, embedding on write and revision, `embed_pending()` for backfills,
+RRF recall, per-result `strategy`, `lexical_score` and `semantic_score`, and a
+benchmark with exact and typo-labeled queries. The exact scan stays. No index has
+earned its place yet.
 
 Acceptance: hybrid recall has a reproducible evaluation, lexical fallback is
 unchanged, and a missing embedding provider degrades instead of failing writes.

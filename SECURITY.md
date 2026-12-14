@@ -11,7 +11,7 @@ believe it has. Do not test against data you do not own.
 
 ## Supported versions
 
-The current 0.1.x line receives security fixes. There are no long-term support
+The current 0.2.x line receives security fixes. There are no long-term support
 branches yet. This will change when there is a stable release to support.
 
 ## Threat model
@@ -72,8 +72,10 @@ quote spoofing and cross-tenant prompt content.
 
 ## Deletion
 
-`forget()` hard-deletes the memory, its evidence and its versions, and invalidates
-active dependents. The audit event retains ids and a content hash, not the text.
+`forget()` hard-deletes the memory, its evidence, its versions and its vectors,
+and invalidates active dependents. The audit event retains ids and a content hash,
+not the text. Embedding rows cascade from the tenant-scoped memory key, so a
+deleted memory cannot leave a vector behind through the normal API.
 SQLite runs with `secure_delete=ON`, which zeroes freed page content. The FTS5
 index is updated through the delete trigger, but index segments that have not
 been merged yet may still contain tokenized text until SQLite rewrites them.
@@ -90,11 +92,25 @@ it reaches FTS5's MATCH grammar. The only dynamic SQL fragments are fixed string
 or a count of placeholders, both marked in the source. Do not introduce string
 interpolation with caller-controlled values.
 
+## Embedding providers
+
+An `EmbeddingProvider` is caller-supplied. Engram validates the model name,
+dimensions and returned vectors, stores the model and content hash next to each
+vector, and never calls a provider on its own. A provider failure on a write
+happens before the transaction, so it cannot leave a memory without a vector. A
+provider failure on recall raises `EmbeddingError`; it does not quietly return a
+different result set and pretend the query succeeded.
+
+The bundled `HashingEmbeddingProvider` is local and deterministic. It sends
+nothing anywhere. A caller that wraps a hosted API owns that API's data boundary:
+memory content leaves the process only because the caller's provider sends it.
+Do not put provider credentials in Engram's database or audit events.
+
 ## Secrets
 
 The core does not read environment variables for credentials and does not make
-network calls. Future provider integrations must take credentials explicitly,
-must not log them, and must not put them in errors, audit events or traces.
+network calls. Provider integrations must take credentials explicitly, must not
+log them, and must not put them in errors, audit events or traces.
 
 ## Dependencies
 

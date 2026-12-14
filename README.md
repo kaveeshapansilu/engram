@@ -16,8 +16,8 @@ favorite programming language.
 
 ## Status
 
-This is the foundation release, not a finished product. The core engine works
-and is covered by tests. Anything not listed here is not implemented yet. See
+This is an early release, not a finished product. The core engine works and is
+covered by tests. Anything not listed here is not implemented yet. See
 [ROADMAP.md](ROADMAP.md) for the honest version.
 
 Working now:
@@ -27,6 +27,9 @@ Working now:
 - Memory creation, retrieval, revision and deletion
 - Evidence-backed provenance with immutable source quotes
 - FTS5 lexical retrieval with recency and importance ranking
+- Optional hybrid retrieval through an `EmbeddingProvider` protocol
+- Reciprocal rank fusion with an exact vector scan, no index required
+- A deterministic local hashing embedder for tests and offline use
 - Transactional writes and optimistic concurrency
 - Strict tenant isolation
 - Idempotent ingestion with caller-provided keys
@@ -36,9 +39,10 @@ Working now:
 - TTL-expiring working memory
 - A small Python API
 
-Not here yet: embedding providers, automatic extraction, consolidation,
-background maintenance, token budgeting, a server, MCP, a dashboard, Postgres
-or pgvector. The interfaces are not pretending otherwise.
+Not here yet: automatic extraction, consolidation, background maintenance,
+token budgeting, a server, MCP, a dashboard, Postgres or pgvector. The interfaces
+are not pretending otherwise. Engram ships no hosted embedding provider and
+downloads no model weights.
 
 ## Requirements
 
@@ -124,6 +128,46 @@ with Engram("./memory.db") as engram:
     ...
 ```
 
+## Hybrid retrieval
+
+Hybrid retrieval is opt in. Pass a provider and vectors are written with each
+memory. Skip it and the lexical path behaves exactly as before.
+
+```python
+from engram import Engram, HashingEmbeddingProvider
+
+with Engram("./memory.db", embedder=HashingEmbeddingProvider()) as engram:
+    results = engram.recall("user:alice", "where does billing run?", limit=5)
+    for result in results:
+        print(result.strategy, result.lexical_score, result.semantic_score)
+```
+
+`HashingEmbeddingProvider` hashes words and character n-grams. It is deterministic,
+needs no model files and handles typos, but it does not understand synonyms. It
+is a test baseline, not a semantic model. The default is 512 dimensions; more
+dimensions improve discrimination and make the exact scan more expensive. Tune
+that with the benchmark, not by vibes.
+
+For a real model, implement `EmbeddingProvider` or wrap a callable:
+
+```python
+from engram import CallableEmbeddingProvider
+
+provider = CallableEmbeddingProvider(
+    model="my-model-v1",
+    dimensions=768,
+    embed=lambda texts: my_client.embed(texts),
+)
+```
+
+The provider owns credentials and network policy. Engram stores one vector per
+memory and model, re-embeds on content changes, and ignores vectors whose stored
+content hash no longer matches. `embed_pending()` backfills a database that was
+written without a provider.
+
+Call `recall(..., retrieval="lexical")` to bypass vectors for one query. If no
+provider is configured, that is already the only path, and writes still work.
+
 ## Core ideas
 
 **Evidence first.** `remember()` requires a `Source` containing the exact quote
@@ -142,6 +186,11 @@ keeps a full snapshot for every revision and invalidation, including who changed
 it and why. `audit_events` survives deletion but contains identifiers and hashes,
 never memory content.
 
+**Embeddings are derived data.** Vectors live in `memory_embeddings`, not in
+`memories`, and are keyed by tenant, memory and model. A lexical-only database
+opens without a provider. Changing the model does not silently mix incompatible
+vectors. Deleting a memory cascades to its vectors.
+
 **Dependencies are explicit.** Link a memory to the fact it was derived from
 with `depends_on`. Engram rejects cycles. Deleting or invalidating a memory
 invalidates its active dependents in the same transaction. Old facts die. Their
@@ -153,11 +202,11 @@ explicit winner. The loser becomes `superseded`, its dependents are invalidated,
 and the history stays inspectable. Automatic detection can come later, with
 benchmarks and a way to turn it off.
 
-**Deletion means deletion.** `forget()` hard-deletes the memory, its evidence and
-its versions, and SQLite runs with `secure_delete` enabled so freed pages are
-zeroed. The audit event keeps a content hash so an operator can prove what was
-removed without retaining the text. Filesystem snapshots, backups and WAL pages
-held by other processes are outside Engram's control, as they are for any
+**Deletion means deletion.** `forget()` hard-deletes the memory, its evidence, its
+versions and its vectors, and SQLite runs with `secure_delete` enabled so freed
+pages are zeroed. The audit event keeps a content hash so an operator can prove
+what was removed without retaining the text. Filesystem snapshots, backups and WAL
+pages held by other processes are outside Engram's control, as they are for any
 database.
 
 ## API at a glance
@@ -166,7 +215,7 @@ database.
 | --- | --- |
 | `remember(...)` | Store a memory with provenance and optional idempotency key |
 | `get(tenant, id)` | Fetch one memory by id |
-| `recall(tenant, query, ...)` | Lexical search with filters and ranking |
+| `recall(tenant, query, ...)` | Lexical or hybrid search with filters and ranking |
 | `revise(tenant, id, patch, ...)` | Create a new version, optionally cascading |
 | `invalidate(tenant, id, ...)` | Retire a memory and its dependents |
 | `forget(tenant, id, ...)` | Hard-delete a memory |
@@ -177,11 +226,13 @@ database.
 | `evidence(tenant, id)` | Read provenance for a memory |
 | `history(tenant, id)` | Read version snapshots |
 | `audit(tenant, ...)` | Read append-only audit events |
+| `embed_pending(tenant, ...)` | Backfill vectors for memories missing one |
 | `stats(tenant)` | Counts by status and kind |
 
 All mutating methods run in a single SQLite transaction. `revise()` accepts
 `expected_version` for optimistic concurrency. `recall()` excludes expired and
-inactive memories by default.
+inactive memories by default. Vector scans are exact and tenant-scoped; there is
+no approximate index yet because the benchmark has not justified one.
 
 ## Development
 
@@ -191,6 +242,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy
 uv run pytest
+uv run python benchmarks/bench.py --count 1000 --queries 100
 ```
 
 The design decisions and their tradeoffs live in

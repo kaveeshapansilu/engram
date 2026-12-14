@@ -10,10 +10,12 @@ Engram is a local-first memory store for agents. The core has to be boring in
 the good way: durable writes, clear isolation boundaries, and retrieval that can
 explain itself. It should work with no API key and no services.
 
-The foundation release deliberately contains no LLM calls. Extraction,
+The core makes no LLM calls and downloads no models. Extraction, hosted
 embedding and consolidation are layers on top of a store that already has the
 invariants they need. Adding those before the store is trustworthy produces a
-very confident system with no idea why it believes anything.
+very confident system with no idea why it believes anything. Hybrid retrieval
+exists now because an embedding is derived data and the storage boundary is
+small. The caller still supplies the provider.
 
 Non-goals for now: being a vector database, a chat history table, or a hosted
 platform. Engram may use a vector index later. It will not become a generic
@@ -23,12 +25,13 @@ index with a memory-themed README.
 
 ```
 src/engram/
-  engine.py    -> public API and SQL
-  models.py    -> domain models, normalization, input contracts
-  db.py        -> connection pragmas, transactions, migrations
-  retrieval.py -> query tokenization, FTS5 expressions, scoring
-  errors.py    -> public exception hierarchy
-  migrations/  -> numbered SQL migrations
+  engine.py     -> public API and SQL
+  models.py     -> domain models, normalization, input contracts
+  embeddings.py -> provider protocol, hashing provider, vector math, RRF
+  db.py         -> connection pragmas, transactions, migrations
+  retrieval.py  -> query tokenization, FTS5 expressions, scoring
+  errors.py     -> public exception hierarchy
+  migrations/   -> numbered SQL migrations
 ```
 
 SQL lives in `engine.py` on purpose. The schema is small, and the invariants
@@ -42,15 +45,18 @@ memories ──< evidence
     │
     ├──< memory_versions
     │
+    ├──< memory_embeddings (tenant, memory, model)
+    │
     ├──< memory_links (from_id) >── memories (to_id)
     │
     └──  audit_events (no foreign key, survives deletion)
 ```
 
 `memories` is the current row. `memory_versions` is the snapshot history.
-`evidence` is append-only provenance. `memory_links` holds `depends_on` and
-`contradicts` edges. `audit_events` records operations and deliberately has no
-foreign key to `memories`, so the event survives a hard delete.
+`evidence` is append-only provenance. `memory_embeddings` holds one vector per
+memory and model. `memory_links` holds `depends_on` and `contradicts` edges.
+`audit_events` records operations and deliberately has no foreign key to
+`memories`, so the event survives a hard delete.
 
 All tenant-owned tables use `(tenant_id, id)` as the key. Evidence, versions and
 links use composite foreign keys that include `tenant_id`. A cross-tenant link
@@ -91,6 +97,8 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
 8. Hard deletion removes memory content, evidence and versions. Audit events keep
    ids and hashes only.
 9. A write either commits completely or leaves no trace in the memory tables.
+10. A stored vector carries the model, dimensions and content hash it was built
+    from. Recall ignores a vector whose hash does not match the current content.
 
 ## Transactions and concurrency
 
@@ -138,9 +146,43 @@ before ranking. Evidence for the returned memories is fetched in one query and
 attached to each result. A memory is useful; a memory plus the quote that
 supports it is auditable.
 
-No embeddings yet. The interface is not pretending otherwise. Hybrid retrieval
-will add a semantic signal without removing the lexical path, because lexical
-search is a good failure mode when an embedding model is unavailable.
+### Hybrid retrieval
+
+Vectors live in a side table so a database written without a provider still opens
+and recalls lexically. A vector row is keyed by `(tenant_id, memory_id, model)`
+and stores dimensions, a float32 blob and the `content_sha256` it was built from.
+The hash is the freshness check. A stale row is ignored rather than trusted, and
+`embed_pending()` writes a replacement for the current model.
+
+`Engram(..., embedder=provider)` embeds on `remember()` and on content changes in
+`revise()`. Embedding happens before the write transaction so a provider failure
+leaves no partial memory and the write lock does not cover a network call. A
+content change whose provider call raced with another writer is embedded again
+inside the transaction, because a missing vector is worse than one extra call.
+
+Recall gets candidates from FTS5 and from an exact scan of the tenant's vectors
+for the configured model. The two ranked lists are fused with reciprocal rank
+fusion:
+
+```
+score(id) = sum over lists of 1 / (60 + rank(id))
+```
+
+RRF is used because BM25 scores and cosine similarities do not share a scale and
+pretending otherwise produces a weights debate with no data behind it. The fused
+score is not returned as a probability. `lexical_score` and `semantic_score`
+remain available for inspection.
+
+The vector scan is exact and keeps a bounded heap. No approximate index is used
+yet. The scan is linear and the benchmark shows it: thousands of vectors cost tens
+of milliseconds per query on a laptop. That is acceptable for a local library and
+it is not free. An index can be added behind the same candidate interface when a
+deployment measures a problem. Filters for tenant, kind, tag, status, expiry and
+`occurred_at` are applied in SQL, so an inactive or expired memory cannot sneak
+back in through the vector path.
+
+Without a provider, or with `retrieval="lexical"`, recall takes the same code
+path as before. The lexical fallback is not a reduced mode; it is the baseline.
 
 ## Revisions, invalidation and deletion
 
@@ -200,15 +242,21 @@ detection is a future proposal, never a silent mutation.
 every passing sentence into a fact is a liability. Extraction belongs in a layer
 with a source, a confidence, and a way to turn it off.
 
-**Lexical retrieval only for now.** It is fast, local, explainable and works
-without a model. Semantic retrieval is the next milestone, not a hidden
-dependency.
+**Optional embeddings, exact scan.** Lexical retrieval is fast, local,
+explainable and needs no model. Hybrid retrieval adds a caller-supplied provider
+and fuses ranks. The exact scan is honest about its cost: linear in the tenant's
+vector count. At some size that stops being acceptable. That is the point where a
+measured index earns its place.
+
+**The bundled embedder is not semantic.** It hashes words and character n-grams,
+so it catches typos and morphology and misses synonyms. Treating its benchmark as
+a semantic retrieval result would be a lie with extra steps.
 
 ## Future seams
 
 The next layers should plug in without rewriting the invariants:
 
-- `EmbeddingProvider` and a vector column or side table, with lexical fallback
+- a vector index behind the same candidate interface, only if measurements demand it
 - an extraction pipeline that emits `Source` plus candidate memories
 - consolidation jobs that create new memories linked to their inputs
 - retention policies that operate on versions and evidence, not raw rows

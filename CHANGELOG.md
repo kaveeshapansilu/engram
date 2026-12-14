@@ -3,9 +3,41 @@
 All notable changes are recorded here. The format follows Keep a Changelog and
 the project uses semantic versioning once there is a stable public API.
 
-## Unreleased
+## 0.2.0 - 2026-12-15
 
-Nothing yet.
+Hybrid retrieval. The package is not published.
+
+### Added
+
+- `EmbeddingProvider` protocol, `CallableEmbeddingProvider` adapter and a
+  deterministic local `HashingEmbeddingProvider`
+- `memory_embeddings` side table keyed by tenant, memory and model, with the
+  content hash used to reject stale vectors
+- Embedding on `remember()` and content-changing `revise()`
+- `embed_pending()` backfill in committed batches
+- Reciprocal rank fusion of lexical and vector candidates
+- `retrieval`, `min_similarity`, per-result `strategy`, `lexical_score` and
+  `semantic_score` on `recall()`
+- Benchmark with exact and typo-labeled queries, lexical versus hybrid quality,
+  latency and storage
+
+### Changed
+
+- `recall()` returns hybrid results when an embedder is configured. Without one,
+  or with `retrieval="lexical"`, the lexical path is unchanged.
+- Schema version is 2. Existing databases migrate in place.
+
+### Known limitations
+
+- The vector scan is exact and linear in the tenant's embedding count.
+- The bundled embedder handles typos and morphology, not synonyms. Bring a real
+  provider for semantic retrieval.
+- No approximate index. It will be added only if measurements justify it.
+- No automatic extraction, consolidation, dreaming or decay policy.
+- Contradictions must be recorded and resolved explicitly.
+- Working memory expiry is enforced during recall, not by a background job.
+- The dependency graph has not been load-tested at tens of thousands of edges.
+- Package publishing and release automation are not configured.
 
 ## 0.1.0 - 2026-12-15
 
