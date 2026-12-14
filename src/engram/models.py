@@ -442,7 +442,7 @@ class RecallDiagnostics(BaseModel):
     embedding_dimensions: int | None = None
     lexical_candidates: int = 0
     semantic_candidates: int = 0
-    stale_vectors: int = 0
+    stale_vectors: int | None = None
     invalid_vectors: int = 0
     degraded: bool = False
     degradation_reason: str | None = None

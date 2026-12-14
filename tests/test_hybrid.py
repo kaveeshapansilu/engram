@@ -207,3 +207,37 @@ def test_provider_failure_during_recall_degrades_to_lexical(tmp_path: Path) -> N
         assert response.diagnostics.degradation_reason is not None
         assert [result.memory.id for result in response.results] == [memory.id]
         assert instance.get("tenant-a", memory.id).access_count == 1
+
+
+def test_rrf_weights_shift_rankings_without_rescaling_scores() -> None:
+    scores = reciprocal_rank_fusion(
+        [["lexical-first"], ["semantic-first"]],
+        weights=[1.0, 0.5],
+    )
+    assert scores["lexical-first"] == pytest.approx(1 / 61)
+    assert scores["semantic-first"] == pytest.approx(0.5 / 61)
+    assert scores["lexical-first"] > scores["semantic-first"]
+
+    for weights in ([1.0], [1.0, -1.0], [1.0, float("nan")], [1.0, True]):
+        with pytest.raises(ValueError, match="weights"):
+            reciprocal_rank_fusion([["a"], ["b"]], weights=weights)  # type: ignore[arg-type]
+
+
+def test_exact_identifier_beats_a_prefix_neighbour(tmp_path: Path) -> None:
+    def source(label: str) -> Source:
+        return Source(kind="conversation", id=label, quote=label)
+
+    with Engram(tmp_path / "memory.db") as instance:
+        exact = instance.remember(
+            "tenant-a",
+            "service42 runs in region one",
+            source=source("exact"),
+        )
+        prefix = instance.remember(
+            "tenant-a",
+            "service420 runs in region two",
+            source=source("prefix"),
+        )
+
+        results = instance.recall("tenant-a", "service42", retrieval="lexical")
+        assert [result.memory.id for result in results[:2]] == [exact.id, prefix.id]

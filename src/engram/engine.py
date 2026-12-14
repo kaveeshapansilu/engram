@@ -20,6 +20,7 @@ from typing import Any, cast
 
 from engram.db import Database
 from engram.embeddings import (
+    DEFAULT_RRF_K,
     EmbeddingProvider,
     normalize_vector,
     pack_vector,
@@ -75,6 +76,7 @@ from engram.retrieval import (
     QueryMode,
     RetrievalStrategy,
     build_match_query,
+    exact_term_coverage,
     extract_terms,
     query_terms,
     relevance_score,
@@ -89,6 +91,9 @@ RRF_CANDIDATE_FLOOR = 25
 DEFAULT_MIN_SIMILARITY = 0.0
 MAX_EMBED_BATCH = 256
 MAX_REVISION_RETRIES = 3
+LEXICAL_EXACT_BOOST = 0.15
+RRF_SEMANTIC_WEIGHT = 0.6
+EXACT_FUSION_BONUS = 0.6
 
 
 @dataclass(frozen=True)
@@ -1058,6 +1063,7 @@ class Engram:
             since=since,
             until=until,
             track_access=track_access,
+            _collect_stale=False,
         )
         return list(response.results)
 
@@ -1077,6 +1083,7 @@ class Engram:
         since: datetime | None = None,
         until: datetime | None = None,
         track_access: bool = True,
+        _collect_stale: bool = True,
     ) -> RecallResponse:
         """Run recall and return the ranking plus degradation diagnostics.
 
@@ -1131,13 +1138,14 @@ class Engram:
         )
         semantic_candidates = 0
         invalid_vectors = 0
-        stale_vectors = 0
+        stale_vectors: int | None = None
 
         with self._db.read() as conn:
             lexical = self._lexical_candidates(
                 conn,
                 tenant=tenant,
                 match=match,
+                terms=terms,
                 limit=candidate_limit if use_hybrid else fetch_limit,
                 kinds=kind_values,
                 tags=tag_values,
@@ -1163,18 +1171,19 @@ class Engram:
                     now=now,
                 )
                 semantic_candidates = len(semantic)
-                stale_vectors = self._count_stale_vectors(
-                    conn,
-                    tenant=tenant,
-                    kinds=kind_values,
-                    tags=tag_values,
-                    include_inactive=include_inactive,
-                    include_expired=include_expired,
-                    since=since_dt,
-                    until=until_dt,
-                    now=now,
-                )
-                candidates = self._fuse(lexical, semantic, limit)
+                if _collect_stale:
+                    stale_vectors = self._count_stale_vectors(
+                        conn,
+                        tenant=tenant,
+                        kinds=kind_values,
+                        tags=tag_values,
+                        include_inactive=include_inactive,
+                        include_expired=include_expired,
+                        since=since_dt,
+                        until=until_dt,
+                        now=now,
+                    )
+                candidates = self._fuse(lexical, semantic, limit, terms)
             else:
                 candidates = lexical[:limit]
             evidence = self._evidence_map(
@@ -1429,6 +1438,7 @@ class Engram:
         *,
         tenant: str,
         match: str,
+        terms: tuple[str, ...],
         limit: int,
         kinds: tuple[MemoryKind, ...] | None,
         tags: tuple[str, ...],
@@ -1470,8 +1480,10 @@ class Engram:
                 occurred_at=memory.occurred_at,
                 now=now,
             )
+            coverage = exact_term_coverage(terms, f"{memory.content} {' '.join(memory.tags)}")
+            score *= 1.0 + LEXICAL_EXACT_BOOST * coverage
             candidates.append(_ScoredMemory(memory=memory, score=score, lexical_score=score))
-        candidates.sort(key=lambda candidate: candidate.score, reverse=True)
+        candidates.sort(key=lambda candidate: (-candidate.score, candidate.memory.id))
         return candidates
 
     def _semantic_candidates(
@@ -1616,6 +1628,7 @@ class Engram:
         lexical: list[_ScoredMemory],
         semantic: list[_ScoredMemory],
         limit: int,
+        terms: tuple[str, ...],
     ) -> list[_ScoredMemory]:
         if not lexical and not semantic:
             return []
@@ -1623,7 +1636,8 @@ class Engram:
             [
                 [candidate.memory.id for candidate in lexical],
                 [candidate.memory.id for candidate in semantic],
-            ]
+            ],
+            weights=[1.0, RRF_SEMANTIC_WEIGHT],
         )
         by_id: dict[str, _ScoredMemory] = {candidate.memory.id: candidate for candidate in lexical}
         for candidate in semantic:
@@ -1637,16 +1651,22 @@ class Engram:
                     lexical_score=existing.lexical_score,
                     semantic_score=candidate.semantic_score,
                 )
-        fused = [
-            _ScoredMemory(
-                memory=candidate.memory,
-                score=scores[candidate.memory.id],
-                lexical_score=candidate.lexical_score,
-                semantic_score=candidate.semantic_score,
+        fused = []
+        for candidate in by_id.values():
+            coverage = exact_term_coverage(
+                terms,
+                f"{candidate.memory.content} {' '.join(candidate.memory.tags)}",
             )
-            for candidate in by_id.values()
-        ]
-        fused.sort(key=lambda candidate: candidate.score, reverse=True)
+            fused.append(
+                _ScoredMemory(
+                    memory=candidate.memory,
+                    score=scores[candidate.memory.id]
+                    + EXACT_FUSION_BONUS * coverage * coverage / (DEFAULT_RRF_K + 1),
+                    lexical_score=candidate.lexical_score,
+                    semantic_score=candidate.semantic_score,
+                )
+            )
+        fused.sort(key=lambda candidate: (-candidate.score, candidate.memory.id))
         return fused[:limit]
 
     @staticmethod

@@ -257,11 +257,7 @@ def stored_vector_similarity(
     try:
         if len(blob) != dimensions * 4:
             return None
-        values = memoryview(blob).cast("f")
-        magnitude_squared = math.sumprod(values, values)
-        if not math.isfinite(magnitude_squared) or magnitude_squared <= 0.0:
-            return None
-        score = math.sumprod(vector, values)
+        score = math.sumprod(vector, memoryview(blob).cast("f"))
     except (StorageError, TypeError, ValueError):
         return None
     if not math.isfinite(score):
@@ -284,12 +280,34 @@ def reciprocal_rank_fusion(
     rankings: Sequence[Sequence[str]],
     *,
     k: int = DEFAULT_RRF_K,
+    weights: Sequence[float] | None = None,
 ) -> dict[str, float]:
-    """Fuse ranked id lists without pretending their scores share a scale."""
+    """Fuse ranked id lists without pretending their scores share a scale.
+
+    A ranking with weight 0 is ignored. Weights are a blunt way to say one
+    retriever is more trustworthy; they are not calibrated probabilities.
+    """
     if not isinstance(k, int) or isinstance(k, bool) or k < 1:
         raise ValueError("k must be a positive integer")
+    if weights is None:
+        ranking_weights = [1.0] * len(rankings)
+    else:
+        if len(weights) != len(rankings):
+            raise ValueError("weights must match the number of rankings")
+        ranking_weights = []
+        for weight in weights:
+            if (
+                not isinstance(weight, (int, float))
+                or isinstance(weight, bool)
+                or not math.isfinite(float(weight))
+                or float(weight) < 0.0
+            ):
+                raise ValueError("weights must be finite non-negative numbers")
+            ranking_weights.append(float(weight))
     scores: dict[str, float] = {}
-    for ranking in rankings:
+    for ranking, weight in zip(rankings, ranking_weights, strict=True):
+        if weight == 0.0:
+            continue
         seen: set[str] = set()
         rank = 0
         for memory_id in ranking:
@@ -297,5 +315,5 @@ def reciprocal_rank_fusion(
                 continue
             seen.add(memory_id)
             rank += 1
-            scores[memory_id] = scores.get(memory_id, 0.0) + 1.0 / (k + rank)
+            scores[memory_id] = scores.get(memory_id, 0.0) + weight / (k + rank)
     return scores

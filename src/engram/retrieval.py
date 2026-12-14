@@ -57,6 +57,19 @@ def term_matches(term: str, candidate: str) -> bool:
     return candidate == term or (uses_prefix_match(term) and candidate.startswith(term))
 
 
+def exact_term_coverage(terms: tuple[str, ...], text: str) -> float:
+    """Fraction of query terms that appear as whole tokens in the text.
+
+    FTS5 prefix matching is useful for morphology and CJK, but it makes
+    ``service42`` match ``service420``. A small exact-token boost keeps the
+    literal match ahead without turning ranking into a second query language.
+    """
+    if not terms:
+        return 0.0
+    tokens = set(extract_terms(text, limit=10_000))
+    return sum(1 for term in terms if term in tokens) / len(terms)
+
+
 def _term_expression(term: str) -> str:
     return f'"{term}"*' if uses_prefix_match(term) else f'"{term}"'
 

@@ -514,7 +514,7 @@ def test_recall_skips_corrupt_vectors_and_reports_them(tmp_path: Path) -> None:
         try:
             conn.execute(
                 "UPDATE memory_embeddings SET vector = ? WHERE tenant_id = ? AND memory_id = ?",
-                (b"\x00" * (32 * 4), "tenant-a", memory.id),
+                (pack_vector([float("nan")] * 32), "tenant-a", memory.id),
             )
             conn.commit()
         finally:
