@@ -4,6 +4,7 @@ from engram.embeddings import (
     CallableEmbeddingProvider,
     EmbeddingProvider,
     HashingEmbeddingProvider,
+    SentenceTransformerEmbeddingProvider,
 )
 from engram.engine import Engram
 from engram.errors import (
@@ -72,6 +73,7 @@ __all__ = [
     "RecallResult",
     "Resolution",
     "RetrievalStrategy",
+    "SentenceTransformerEmbeddingProvider",
     "Source",
     "StorageError",
 ]

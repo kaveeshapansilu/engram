@@ -21,6 +21,9 @@ classifiers = [
 ]
 dependencies = ["pydantic>=2.10,<3"]
 
+[project.optional-dependencies]
+semantic = ["sentence-transformers>=3.0,<6"]
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.115",
@@ -50,6 +53,10 @@ strict = true
 plugins = ["pydantic.mypy"]
 warn_unreachable = true
 files = ["src"]
+
+[[tool.mypy.overrides]]
+module = "sentence_transformers.*"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

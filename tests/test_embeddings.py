@@ -562,3 +562,99 @@ def test_embedding_identity_must_match_before_vectors_are_used(tmp_path: Path) -
         assert [result.memory.id for result in response.results] == [memory.id]
         assert instance.embed_pending("tenant-a") == 1
         assert instance.recall("tenant-a", "billing")[0].semantic_score == pytest.approx(1.0)
+
+
+def test_sentence_transformer_provider_wraps_optional_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from engram import SentenceTransformerEmbeddingProvider
+
+    calls: dict[str, object] = {}
+
+    class FakeModel:
+        def __init__(self, name: str, **kwargs: object) -> None:
+            calls["name"] = name
+            calls["init"] = kwargs
+
+        def get_sentence_embedding_dimension(self) -> int:
+            return 3
+
+        def encode(self, texts: Sequence[str], **kwargs: object) -> list[list[float]]:
+            calls["encode"] = kwargs
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+    module = types.ModuleType("sentence_transformers")
+    module.SentenceTransformer = FakeModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", module)
+
+    provider = SentenceTransformerEmbeddingProvider(
+        "fake/mini",
+        device="cpu",
+        batch_size=7,
+        allow_download=False,
+        revision="2",
+    )
+    assert provider.model == "st:fake/mini"
+    assert provider.provider == "sentence-transformers"
+    assert provider.revision == "2"
+    assert provider.dimensions == 3
+    assert calls["name"] == "fake/mini"
+    assert calls["init"] == {
+        "device": "cpu",
+        "cache_folder": None,
+        "local_files_only": True,
+    }
+    (vector,) = provider.embed(["hello"])
+    assert vector == [1.0, 0.0, 0.0]
+    assert calls["encode"] == {
+        "batch_size": 7,
+        "normalize_embeddings": True,
+        "convert_to_numpy": True,
+        "show_progress_bar": False,
+    }
+
+
+def test_sentence_transformer_provider_reports_a_missing_extra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from engram import SentenceTransformerEmbeddingProvider
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    with pytest.raises(EmbeddingError, match=r"engram-memory\[semantic\]"):
+        SentenceTransformerEmbeddingProvider("fake/mini")
+
+
+def test_sentence_transformer_provider_validates_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from engram import SentenceTransformerEmbeddingProvider
+
+    class FakeModel:
+        def __init__(self, name: str, **kwargs: object) -> None:
+            pass
+
+        def get_sentence_embedding_dimension(self) -> int:
+            return 2
+
+        def encode(self, texts: Sequence[str], **kwargs: object) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    module = types.ModuleType("sentence_transformers")
+    module.SentenceTransformer = FakeModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", module)
+
+    with pytest.raises(ValueError, match="model_name"):
+        SentenceTransformerEmbeddingProvider("")
+    with pytest.raises(ValueError, match="batch_size"):
+        SentenceTransformerEmbeddingProvider("fake/mini", batch_size=0)
+    provider = SentenceTransformerEmbeddingProvider("fake/mini")
+    with pytest.raises(EmbeddingError, match="must be text"):
+        provider.embed([None])  # type: ignore[list-item]

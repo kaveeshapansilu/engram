@@ -28,6 +28,7 @@ from engram.models import (
 DEFAULT_HASHING_DIMENSIONS = 512
 DEFAULT_NGRAM_SIZE = 3
 DEFAULT_RRF_K = 60
+MAX_PROVIDER_BATCH = 256
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
@@ -96,6 +97,100 @@ class CallableEmbeddingProvider:
 
     def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
         return self._embed(texts)
+
+
+class SentenceTransformerEmbeddingProvider:
+    """Optional local semantic embeddings through sentence-transformers.
+
+    The dependency is intentionally optional. Install ``engram-memory[semantic]``
+    and pass a model name. Downloads are off by default: set ``allow_download=True``
+    once, then keep it false in offline or production environments.
+
+    The wrapper does not pick a default model for you. Model quality, license and
+    download size are application decisions, not storage decisions.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        provider: str = "sentence-transformers",
+        revision: str = "1",
+        device: str | None = None,
+        batch_size: int = 32,
+        allow_download: bool = False,
+        cache_folder: str | None = None,
+    ) -> None:
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError("model_name must be a non-empty string")
+        if (
+            not isinstance(batch_size, int)
+            or isinstance(batch_size, bool)
+            or not 1 <= batch_size <= MAX_PROVIDER_BATCH
+        ):
+            raise ValueError(f"batch_size must be an integer between 1 and {MAX_PROVIDER_BATCH}")
+        if not isinstance(allow_download, bool):
+            raise ValueError("allow_download must be a boolean")
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:
+            raise EmbeddingError(
+                "sentence-transformers is not installed; install engram-memory[semantic]"
+            ) from exc
+        try:
+            self._model = SentenceTransformer(
+                model_name,
+                device=device,
+                cache_folder=cache_folder,
+                local_files_only=not allow_download,
+            )
+            dimension_method = getattr(self._model, "get_embedding_dimension", None)
+            if dimension_method is None:
+                dimension_method = self._model.get_sentence_embedding_dimension
+            dimensions = dimension_method()
+        except Exception as exc:
+            raise EmbeddingError(
+                f"could not load sentence-transformers model {model_name!r}: {exc}"
+            ) from exc
+        if not isinstance(dimensions, int):
+            raise EmbeddingError("sentence-transformers returned no embedding dimension")
+        self._dimensions = validate_dimensions(dimensions)
+        self._identifier = f"st:{model_name}"
+        self._provider = validate_provider_id(provider)
+        self._revision = validate_embedding_revision(revision)
+        self._batch_size = batch_size
+
+    @property
+    def model(self) -> str:
+        return self._identifier
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    @property
+    def revision(self) -> str:
+        return self._revision
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
+        inputs = list(texts)
+        if any(not isinstance(text, str) for text in inputs):
+            raise EmbeddingError("embedding input must be text")
+        try:
+            vectors = self._model.encode(
+                inputs,
+                batch_size=self._batch_size,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
+        except Exception as exc:
+            raise EmbeddingError("sentence-transformers inference failed") from exc
+        return [list(map(float, vector)) for vector in vectors]
 
 
 class HashingEmbeddingProvider:
