@@ -1096,8 +1096,8 @@ class Engram:
         terms = query_terms(query)
         if mode not in ("any", "all"):
             raise InvalidInputError("mode must be 'any' or 'all'")
-        if retrieval not in ("lexical", "hybrid"):
-            raise InvalidInputError("retrieval must be 'lexical' or 'hybrid'")
+        if retrieval not in ("lexical", "hybrid", "semantic"):
+            raise InvalidInputError("retrieval must be 'lexical', 'hybrid' or 'semantic'")
         limit = self._limit(limit)
         kind_values = self._kind_filter(kinds)
         tag_values = self._tags(tags)
@@ -1113,7 +1113,10 @@ class Engram:
         if since_dt is not None and until_dt is not None and since_dt > until_dt:
             raise InvalidInputError("since must not be after until")
 
-        use_hybrid = retrieval == "hybrid" and self._embedder is not None
+        use_hybrid = retrieval in ("hybrid", "semantic") and self._embedder is not None
+        use_lexical = retrieval != "semantic"
+        if retrieval == "semantic" and self._embedder is None:
+            raise InvalidStateError("semantic retrieval needs an embedding provider")
         degraded = False
         degradation_reason: str | None = None
         query_vector: tuple[float, ...] | None = None
@@ -1121,6 +1124,8 @@ class Engram:
             try:
                 query_vector = self._embed_texts([query])[0]
             except EmbeddingError:
+                if retrieval == "semantic":
+                    raise
                 # Retrieval is read-only. A provider outage should not take the
                 # lexical index down with it. Writes still fail loudly.
                 use_hybrid = False
@@ -1128,6 +1133,8 @@ class Engram:
                 degradation_reason = "embedding provider unavailable; used lexical retrieval"
 
         strategy: RetrievalStrategy = "hybrid" if use_hybrid else "lexical"
+        if use_hybrid and retrieval == "semantic":
+            strategy = "semantic"
 
         now = utc_now()
         match = build_match_query(terms, mode=mode)
@@ -1141,19 +1148,23 @@ class Engram:
         stale_vectors: int | None = None
 
         with self._db.read() as conn:
-            lexical = self._lexical_candidates(
-                conn,
-                tenant=tenant,
-                match=match,
-                terms=terms,
-                limit=candidate_limit if use_hybrid else fetch_limit,
-                kinds=kind_values,
-                tags=tag_values,
-                include_inactive=include_inactive,
-                include_expired=include_expired,
-                since=since_dt,
-                until=until_dt,
-                now=now,
+            lexical = (
+                self._lexical_candidates(
+                    conn,
+                    tenant=tenant,
+                    match=match,
+                    terms=terms,
+                    limit=candidate_limit if use_hybrid else fetch_limit,
+                    kinds=kind_values,
+                    tags=tag_values,
+                    include_inactive=include_inactive,
+                    include_expired=include_expired,
+                    since=since_dt,
+                    until=until_dt,
+                    now=now,
+                )
+                if use_lexical
+                else []
             )
             if use_hybrid:
                 semantic, invalid_vectors = self._semantic_candidates(
@@ -1183,7 +1194,10 @@ class Engram:
                         until=until_dt,
                         now=now,
                     )
-                candidates = self._fuse(lexical, semantic, limit, terms)
+                if retrieval == "semantic":
+                    candidates = semantic[:limit]
+                else:
+                    candidates = self._fuse(lexical, semantic, limit, terms)
             else:
                 candidates = lexical[:limit]
             evidence = self._evidence_map(

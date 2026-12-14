@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 
 from engram import (
+    CallableEmbeddingProvider,
     Engram,
     HashingEmbeddingProvider,
     InvalidInputError,
+    InvalidStateError,
     MemoryKind,
     Source,
 )
@@ -241,3 +243,37 @@ def test_exact_identifier_beats_a_prefix_neighbour(tmp_path: Path) -> None:
 
         results = instance.recall("tenant-a", "service42", retrieval="lexical")
         assert [result.memory.id for result in results[:2]] == [exact.id, prefix.id]
+
+
+def test_semantic_retrieval_skips_the_lexical_candidates(tmp_path: Path) -> None:
+    def embed(texts: Sequence[str]) -> Sequence[Sequence[float]]:
+        match = any("billing" in text.casefold() or "payment" in text.casefold() for text in texts)
+        return [[1.0, 0.0] if match else [0.0, 1.0] for _ in texts]
+
+    provider = CallableEmbeddingProvider(model="toy", dimensions=2, embed=embed)
+    with Engram(tmp_path / "memory.db", embedder=provider) as instance:
+        billing = instance.remember(
+            "tenant-a",
+            "Alice deploys the billing service",
+            source=Source(kind="conversation", id="s1", quote="billing"),
+        )
+        instance.remember(
+            "tenant-a",
+            "The office coffee machine is broken",
+            source=Source(kind="conversation", id="s2", quote="coffee"),
+        )
+
+        assert instance.recall("tenant-a", "payment", retrieval="lexical") == []
+        (result,) = instance.recall("tenant-a", "payment", retrieval="semantic")
+        assert result.memory.id == billing.id
+        assert result.strategy == "semantic"
+        assert result.lexical_score is None
+        assert result.semantic_score == pytest.approx(1.0)
+
+
+def test_semantic_retrieval_requires_a_provider(tmp_path: Path) -> None:
+    with (
+        Engram(tmp_path / "memory.db") as instance,
+        pytest.raises(InvalidStateError, match="semantic"),
+    ):
+        instance.recall("tenant-a", "billing", retrieval="semantic")

@@ -424,7 +424,7 @@ class RecallResult(BaseModel):
     score: float
     matched_terms: tuple[str, ...]
     evidence: tuple[Evidence, ...]
-    strategy: Literal["lexical", "hybrid"] = "lexical"
+    strategy: Literal["lexical", "hybrid", "semantic"] = "lexical"
     lexical_score: float | None = None
     semantic_score: float | None = None
 
@@ -434,8 +434,8 @@ class RecallDiagnostics(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    requested_strategy: Literal["lexical", "hybrid"]
-    strategy: Literal["lexical", "hybrid"]
+    requested_strategy: Literal["lexical", "hybrid", "semantic"]
+    strategy: Literal["lexical", "hybrid", "semantic"]
     embedding_model: str | None = None
     embedding_provider: str | None = None
     embedding_revision: str | None = None
