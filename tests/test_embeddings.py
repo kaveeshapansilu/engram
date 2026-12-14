@@ -41,6 +41,14 @@ class RecordingProvider:
         return self.inner.model
 
     @property
+    def provider(self) -> str:
+        return self.inner.provider
+
+    @property
+    def revision(self) -> str:
+        return self.inner.revision
+
+    @property
     def dimensions(self) -> int:
         return self.inner.dimensions
 
@@ -492,3 +500,65 @@ def test_backfill_keeps_completed_batches_after_a_provider_failure(tmp_path: Pat
         assert instance.embed_pending("tenant-a", batch_size=2) == 2
 
     assert len(_embedding_rows(str(path))) == 4
+
+
+def test_recall_skips_corrupt_vectors_and_reports_them(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    with Engram(path, embedder=HashingEmbeddingProvider(dimensions=32)) as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "Alice deploys billing",
+            source=Source(kind="conversation", id="s1", quote="billing"),
+        )
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute(
+                "UPDATE memory_embeddings SET vector = ? WHERE tenant_id = ? AND memory_id = ?",
+                (b"\x00" * (32 * 4), "tenant-a", memory.id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = instance.recall_with_diagnostics("tenant-a", "billing")
+        assert response.diagnostics.invalid_vectors == 1
+        assert response.diagnostics.stale_vectors == 0
+        assert response.diagnostics.degraded is False
+        assert [result.memory.id for result in response.results] == [memory.id]
+        assert response.results[0].semantic_score is None
+
+
+def test_embedding_identity_must_match_before_vectors_are_used(tmp_path: Path) -> None:
+    from engram import CallableEmbeddingProvider
+
+    def embed(texts: Sequence[str]) -> Sequence[Sequence[float]]:
+        return [[1.0, 0.0] for _ in texts]
+
+    first = CallableEmbeddingProvider(
+        model="same-model",
+        provider="first",
+        revision="1",
+        dimensions=2,
+        embed=embed,
+    )
+    second = CallableEmbeddingProvider(
+        model="same-model",
+        provider="second",
+        revision="1",
+        dimensions=2,
+        embed=embed,
+    )
+    path = tmp_path / "memory.db"
+    with Engram(path, embedder=first) as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "Alice deploys billing",
+            source=Source(kind="conversation", id="s1", quote="billing"),
+        )
+
+    with Engram(path, embedder=second) as instance:
+        response = instance.recall_with_diagnostics("tenant-a", "billing")
+        assert response.diagnostics.semantic_candidates == 0
+        assert [result.memory.id for result in response.results] == [memory.id]
+        assert instance.embed_pending("tenant-a") == 1
+        assert instance.recall("tenant-a", "billing")[0].semantic_score == pytest.approx(1.0)

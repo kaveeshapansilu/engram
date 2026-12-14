@@ -18,7 +18,12 @@ from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from engram.errors import EmbeddingError, StorageError
-from engram.models import validate_dimensions, validate_model_id
+from engram.models import (
+    validate_dimensions,
+    validate_embedding_revision,
+    validate_model_id,
+    validate_provider_id,
+)
 
 DEFAULT_HASHING_DIMENSIONS = 512
 DEFAULT_NGRAM_SIZE = 3
@@ -62,16 +67,28 @@ class CallableEmbeddingProvider:
         model: str,
         dimensions: int,
         embed: Callable[[Sequence[str]], Sequence[Sequence[float]]],
+        provider: str | None = None,
+        revision: str = "1",
     ) -> None:
         self._model = validate_model_id(model)
         self._dimensions = validate_dimensions(dimensions)
         if not callable(embed):
             raise ValueError("embed must be callable")
         self._embed = embed
+        self._provider = validate_provider_id(provider or model)
+        self._revision = validate_embedding_revision(revision)
 
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    @property
+    def revision(self) -> str:
+        return self._revision
 
     @property
     def dimensions(self) -> int:
@@ -110,10 +127,20 @@ class HashingEmbeddingProvider:
             if model is not None
             else f"engram-hash-v{ngram_size}-{dimensions}"
         )
+        self._provider = "engram-hash"
+        self._revision = f"v{ngram_size}"
 
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    @property
+    def revision(self) -> str:
+        return self._revision
 
     @property
     def dimensions(self) -> int:
@@ -215,6 +242,31 @@ def dot_from_blob(vector: Sequence[float], blob: bytes, dimensions: int) -> floa
     # path. The scan is linear, so that overhead is the difference between
     # usable and annoying.
     return math.sumprod(vector, memoryview(blob).cast("f"))
+
+
+def stored_vector_similarity(
+    vector: Sequence[float],
+    blob: bytes,
+    dimensions: int,
+) -> float | None:
+    """Return cosine similarity, or None when a stored vector is unusable.
+
+    Embeddings are derived data. A corrupt row should be skipped and reported,
+    not turn every recall in the tenant into a storage failure.
+    """
+    try:
+        if len(blob) != dimensions * 4:
+            return None
+        values = memoryview(blob).cast("f")
+        magnitude_squared = math.sumprod(values, values)
+        if not math.isfinite(magnitude_squared) or magnitude_squared <= 0.0:
+            return None
+        score = math.sumprod(vector, values)
+    except (StorageError, TypeError, ValueError):
+        return None
+    if not math.isfinite(score):
+        return None
+    return max(-1.0, min(1.0, score))
 
 
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:

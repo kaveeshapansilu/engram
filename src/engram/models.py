@@ -182,6 +182,21 @@ def validate_model_id(value: str) -> str:
     return value
 
 
+def validate_provider_id(value: str) -> str:
+    if not isinstance(value, str) or not MODEL_RE.fullmatch(value):
+        raise ValueError(
+            "embedding provider must be 1-128 chars, start alphanumeric, and use only "
+            "letters, digits, '.', '_', ':', '/' or '-'"
+        )
+    return value
+
+
+def validate_embedding_revision(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 128 or "\x00" in value:
+        raise ValueError("embedding revision must be 1-128 printable characters")
+    return value.strip()
+
+
 def validate_dimensions(value: int) -> int:
     if (
         not isinstance(value, int)
@@ -412,6 +427,32 @@ class RecallResult(BaseModel):
     strategy: Literal["lexical", "hybrid"] = "lexical"
     lexical_score: float | None = None
     semantic_score: float | None = None
+
+
+class RecallDiagnostics(BaseModel):
+    """What recall actually did, without memory content or provider secrets."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    requested_strategy: Literal["lexical", "hybrid"]
+    strategy: Literal["lexical", "hybrid"]
+    embedding_model: str | None = None
+    embedding_provider: str | None = None
+    embedding_revision: str | None = None
+    embedding_dimensions: int | None = None
+    lexical_candidates: int = 0
+    semantic_candidates: int = 0
+    stale_vectors: int = 0
+    invalid_vectors: int = 0
+    degraded: bool = False
+    degradation_reason: str | None = None
+
+
+class RecallResponse(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    results: tuple[RecallResult, ...]
+    diagnostics: RecallDiagnostics
 
 
 class AuditEvent(BaseModel):

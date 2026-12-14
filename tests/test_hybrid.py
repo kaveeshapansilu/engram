@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from engram import (
-    EmbeddingError,
     Engram,
     HashingEmbeddingProvider,
     InvalidInputError,
@@ -187,7 +186,7 @@ def test_hybrid_access_tracking_counts_returned_results(tmp_path: Path) -> None:
         assert instance.get("tenant-a", memory.id).access_count == 1
 
 
-def test_provider_failure_during_recall_leaves_access_counts_alone(tmp_path: Path) -> None:
+def test_provider_failure_during_recall_degrades_to_lexical(tmp_path: Path) -> None:
     class ToggleProvider:
         model = "toggle"
         dimensions = 4
@@ -202,6 +201,9 @@ def test_provider_failure_during_recall_leaves_access_counts_alone(tmp_path: Pat
     with Engram(tmp_path / "memory.db", embedder=provider) as instance:
         memory = instance.remember("tenant-a", "billing fact", source=_source("billing"))
         provider.fail = True
-        with pytest.raises(EmbeddingError, match="down"):
-            instance.recall("tenant-a", "billing")
-        assert instance.get("tenant-a", memory.id).access_count == 0
+        response = instance.recall_with_diagnostics("tenant-a", "billing")
+        assert response.diagnostics.degraded is True
+        assert response.diagnostics.strategy == "lexical"
+        assert response.diagnostics.degradation_reason is not None
+        assert [result.memory.id for result in response.results] == [memory.id]
+        assert instance.get("tenant-a", memory.id).access_count == 1

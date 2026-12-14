@@ -21,10 +21,10 @@ from typing import Any, cast
 from engram.db import Database
 from engram.embeddings import (
     EmbeddingProvider,
-    dot_from_blob,
     normalize_vector,
     pack_vector,
     reciprocal_rank_fusion,
+    stored_vector_similarity,
 )
 from engram.errors import (
     ConflictError,
@@ -47,6 +47,8 @@ from engram.models import (
     MemoryStats,
     MemoryStatus,
     MemoryVersion,
+    RecallDiagnostics,
+    RecallResponse,
     RecallResult,
     Resolution,
     Source,
@@ -61,9 +63,11 @@ from engram.models import (
     utc_now,
     validate_actor,
     validate_dimensions,
+    validate_embedding_revision,
     validate_idempotency_key,
     validate_memory_id,
     validate_model_id,
+    validate_provider_id,
     validate_reason,
     validate_tenant_id,
 )
@@ -116,9 +120,16 @@ class Engram:
         self._embed_lock = RLock()
         self._embedder = embedder
         self._embedding_model: str | None = None
+        self._embedding_provider: str | None = None
+        self._embedding_revision: str | None = None
         self._embedding_dimensions: int | None = None
         if embedder is not None:
-            self._embedding_model, self._embedding_dimensions = self._embedder_config(embedder)
+            (
+                self._embedding_model,
+                self._embedding_provider,
+                self._embedding_revision,
+                self._embedding_dimensions,
+            ) = self._embedder_config(embedder)
         self._db = Database(path, busy_timeout_ms=busy_timeout_ms)
 
     @property
@@ -133,6 +144,14 @@ class Engram:
     def embedding_model(self) -> str | None:
         """The model name vectors are stored under, or None for lexical only."""
         return self._embedding_model
+
+    @property
+    def embedding_provider(self) -> str | None:
+        return self._embedding_provider
+
+    @property
+    def embedding_revision(self) -> str | None:
+        return self._embedding_revision
 
     def close(self) -> None:
         self._db.close()
@@ -706,6 +725,8 @@ class Engram:
             raise InvalidInputError("include_inactive must be a boolean")
         actor = self._actor(actor)
         model = cast(str, self._embedding_model)
+        provider = cast(str, self._embedding_provider)
+        revision = cast(str, self._embedding_revision)
         dimensions = cast(int, self._embedding_dimensions)
         status_clause = "" if include_inactive else "AND m.status = 'active'"
         query = f"""
@@ -719,6 +740,8 @@ class Engram:
                   WHERE e.tenant_id = m.tenant_id
                     AND e.memory_id = m.id
                     AND e.model = ?
+                    AND e.provider = ?
+                    AND e.revision = ?
                     AND e.dimensions = ?
                     AND e.content_sha256 = m.content_sha256
               )
@@ -739,6 +762,8 @@ class Engram:
                         cursor_created,
                         cursor_id,
                         model,
+                        provider,
+                        revision,
                         dimensions,
                         batch_size,
                     ),
@@ -1015,14 +1040,50 @@ class Engram:
     ) -> list[RecallResult]:
         """Search memories with FTS5, optionally fused with vector candidates.
 
-        Hybrid retrieval needs an embedder. Without one, or with
-        ``retrieval="lexical"``, this is the same lexical path as before. Vector
-        candidates are ranked by cosine similarity and fused with reciprocal rank
-        fusion. ``min_similarity`` drops weak vector candidates before fusion;
-        the default keeps only positive similarity.
+        Hybrid retrieval needs an embedder. Without one, with
+        ``retrieval="lexical"``, or when the provider fails at query time, this
+        falls back to the lexical path instead of refusing to answer.
+        """
+        response = self.recall_with_diagnostics(
+            tenant_id,
+            query,
+            limit=limit,
+            kinds=kinds,
+            tags=tags,
+            mode=mode,
+            retrieval=retrieval,
+            min_similarity=min_similarity,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            since=since,
+            until=until,
+            track_access=track_access,
+        )
+        return list(response.results)
 
-        ``mode="all"`` requires every lexical query term. ``mode="any"`` is the
-        default. Semantic ranking always uses the whole query.
+    def recall_with_diagnostics(
+        self,
+        tenant_id: str,
+        query: str,
+        *,
+        limit: int = DEFAULT_RECALL_LIMIT,
+        kinds: Iterable[MemoryKind | str] | None = None,
+        tags: Iterable[str] = (),
+        mode: QueryMode = "any",
+        retrieval: RetrievalStrategy = "hybrid",
+        min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        include_inactive: bool = False,
+        include_expired: bool = False,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        track_access: bool = True,
+    ) -> RecallResponse:
+        """Run recall and return the ranking plus degradation diagnostics.
+
+        Query embedding happens before the read transaction. If inference fails,
+        recall degrades to lexical search and says so in ``diagnostics``. Stored
+        vectors with the wrong identity, stale content hash or unusable bytes are
+        skipped rather than trusted.
         """
         tenant = self._tenant(tenant_id)
         terms = query_terms(query)
@@ -1046,8 +1107,20 @@ class Engram:
             raise InvalidInputError("since must not be after until")
 
         use_hybrid = retrieval == "hybrid" and self._embedder is not None
+        degraded = False
+        degradation_reason: str | None = None
+        query_vector: tuple[float, ...] | None = None
+        if use_hybrid:
+            try:
+                query_vector = self._embed_texts([query])[0]
+            except EmbeddingError:
+                # Retrieval is read-only. A provider outage should not take the
+                # lexical index down with it. Writes still fail loudly.
+                use_hybrid = False
+                degraded = True
+                degradation_reason = "embedding provider unavailable; used lexical retrieval"
+
         strategy: RetrievalStrategy = "hybrid" if use_hybrid else "lexical"
-        query_vector = self._embed_texts([query])[0] if use_hybrid else None
 
         now = utc_now()
         match = build_match_query(terms, mode=mode)
@@ -1056,6 +1129,9 @@ class Engram:
             max(limit * MAX_FETCH_MULTIPLIER, RRF_CANDIDATE_FLOOR),
             MAX_FETCH_ROWS,
         )
+        semantic_candidates = 0
+        invalid_vectors = 0
+        stale_vectors = 0
 
         with self._db.read() as conn:
             lexical = self._lexical_candidates(
@@ -1072,12 +1148,24 @@ class Engram:
                 now=now,
             )
             if use_hybrid:
-                semantic = self._semantic_candidates(
+                semantic, invalid_vectors = self._semantic_candidates(
                     conn,
                     tenant=tenant,
                     query_vector=cast(tuple[float, ...], query_vector),
                     limit=candidate_limit,
                     min_similarity=min_similarity,
+                    kinds=kind_values,
+                    tags=tag_values,
+                    include_inactive=include_inactive,
+                    include_expired=include_expired,
+                    since=since_dt,
+                    until=until_dt,
+                    now=now,
+                )
+                semantic_candidates = len(semantic)
+                stale_vectors = self._count_stale_vectors(
+                    conn,
+                    tenant=tenant,
                     kinds=kind_values,
                     tags=tag_values,
                     include_inactive=include_inactive,
@@ -1121,7 +1209,7 @@ class Engram:
                 for candidate in candidates
             ]
 
-        return [
+        results = tuple(
             RecallResult(
                 memory=candidate.memory,
                 score=candidate.score,
@@ -1132,7 +1220,22 @@ class Engram:
                 semantic_score=candidate.semantic_score,
             )
             for candidate in candidates
-        ]
+        )
+        diagnostics = RecallDiagnostics(
+            requested_strategy=retrieval,
+            strategy=strategy,
+            embedding_model=self._embedding_model,
+            embedding_provider=self._embedding_provider,
+            embedding_revision=self._embedding_revision,
+            embedding_dimensions=self._embedding_dimensions,
+            lexical_candidates=len(lexical),
+            semantic_candidates=semantic_candidates,
+            stale_vectors=stale_vectors,
+            invalid_vectors=invalid_vectors,
+            degraded=degraded,
+            degradation_reason=degradation_reason,
+        )
+        return RecallResponse(results=results, diagnostics=diagnostics)
 
     def evidence(self, tenant_id: str, memory_id: str) -> tuple[Evidence, ...]:
         tenant = self._tenant(tenant_id)
@@ -1386,9 +1489,14 @@ class Engram:
         since: datetime | None,
         until: datetime | None,
         now: datetime,
-    ) -> list[_ScoredMemory]:
-        if self._embedding_model is None or self._embedding_dimensions is None:
-            return []
+    ) -> tuple[list[_ScoredMemory], int]:
+        if (
+            self._embedding_model is None
+            or self._embedding_provider is None
+            or self._embedding_revision is None
+            or self._embedding_dimensions is None
+        ):
+            return [], 0
         clauses, params = self._recall_filters(
             tenant=tenant,
             kinds=kinds,
@@ -1401,12 +1509,15 @@ class Engram:
         )
         where = [
             "e.model = ?",
+            "e.provider = ?",
+            "e.revision = ?",
             "e.dimensions = ?",
             "e.content_sha256 = m.content_sha256",
             *clauses,
         ]
         # Exact scan for now. The heap keeps memory bounded, and vectors carry
-        # their own model and dimension so a provider change cannot mix them.
+        # their own provider, revision and dimensions so a config change cannot
+        # mix incompatible spaces.
         query = f"""
             SELECT e.memory_id AS memory_id, e.vector AS vector
             FROM memory_embeddings AS e
@@ -1414,21 +1525,25 @@ class Engram:
             WHERE {" AND ".join(where)}
             """  # noqa: S608 - where holds fixed fragments with bound parameters
         nearest: list[tuple[float, str]] = []
+        invalid = 0
         for row in conn.execute(
             query,
-            [self._embedding_model, self._embedding_dimensions, *params],
+            [
+                self._embedding_model,
+                self._embedding_provider,
+                self._embedding_revision,
+                self._embedding_dimensions,
+                *params,
+            ],
         ):
-            score = max(
-                -1.0,
-                min(
-                    1.0,
-                    dot_from_blob(
-                        query_vector,
-                        row["vector"],
-                        self._embedding_dimensions,
-                    ),
-                ),
+            score = stored_vector_similarity(
+                query_vector,
+                row["vector"],
+                self._embedding_dimensions,
             )
+            if score is None:
+                invalid += 1
+                continue
             if score <= min_similarity:
                 continue
             item = (score, str(row["memory_id"]))
@@ -1445,7 +1560,56 @@ class Engram:
             if memory is None:
                 continue
             candidates.append(_ScoredMemory(memory=memory, score=score, semantic_score=score))
-        return candidates
+        return candidates, invalid
+
+    def _count_stale_vectors(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        kinds: tuple[MemoryKind, ...] | None,
+        tags: tuple[str, ...],
+        include_inactive: bool,
+        include_expired: bool,
+        since: datetime | None,
+        until: datetime | None,
+        now: datetime,
+    ) -> int:
+        if (
+            self._embedding_model is None
+            or self._embedding_provider is None
+            or self._embedding_revision is None
+            or self._embedding_dimensions is None
+        ):
+            return 0
+        clauses, params = self._recall_filters(
+            tenant=tenant,
+            kinds=kinds,
+            tags=tags,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            since=since,
+            until=until,
+            now=now,
+        )
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS count
+            FROM memory_embeddings AS e
+            JOIN memories AS m ON m.tenant_id = e.tenant_id AND m.id = e.memory_id
+            WHERE e.model = ? AND e.provider = ? AND e.revision = ?
+              AND e.dimensions = ? AND e.content_sha256 <> m.content_sha256
+              AND {" AND ".join(clauses)}
+            """,  # noqa: S608 - clauses hold fixed fragments with bound parameters
+            [
+                self._embedding_model,
+                self._embedding_provider,
+                self._embedding_revision,
+                self._embedding_dimensions,
+                *params,
+            ],
+        ).fetchone()
+        return int(row["count"])
 
     @staticmethod
     def _fuse(
@@ -1524,15 +1688,19 @@ class Engram:
         now: datetime,
     ) -> None:
         model = cast(str, self._embedding_model)
+        provider = cast(str, self._embedding_provider)
+        revision = cast(str, self._embedding_revision)
         dimensions = cast(int, self._embedding_dimensions)
         timestamp = to_db_timestamp(now)
         conn.execute(
             """
             INSERT INTO memory_embeddings (
-                tenant_id, memory_id, model, dimensions, vector,
+                tenant_id, memory_id, model, provider, revision, dimensions, vector,
                 content_sha256, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (tenant_id, memory_id, model) DO UPDATE SET
+                provider = excluded.provider,
+                revision = excluded.revision,
                 dimensions = excluded.dimensions,
                 vector = excluded.vector,
                 content_sha256 = excluded.content_sha256,
@@ -1542,6 +1710,8 @@ class Engram:
                 tenant,
                 memory_id,
                 model,
+                provider,
+                revision,
                 dimensions,
                 pack_vector(vector),
                 content_hash,
@@ -1983,15 +2153,17 @@ class Engram:
         return value
 
     @staticmethod
-    def _embedder_config(value: EmbeddingProvider) -> tuple[str, int]:
+    def _embedder_config(value: EmbeddingProvider) -> tuple[str, str, str, int]:
         try:
             model = validate_model_id(value.model)
+            provider = validate_provider_id(getattr(value, "provider", model))
+            revision = validate_embedding_revision(getattr(value, "revision", "1"))
             dimensions = validate_dimensions(value.dimensions)
         except (AttributeError, TypeError, ValueError) as exc:
             raise InvalidInputError(f"invalid embedding provider: {exc}") from exc
         if not callable(getattr(value, "embed", None)):
             raise InvalidInputError("embedding provider must define embed(texts)")
-        return model, dimensions
+        return model, provider, revision, dimensions
 
     @staticmethod
     def _probability(value: float, name: str) -> float:

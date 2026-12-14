@@ -25,7 +25,7 @@ def _tables(path: Path) -> set[str]:
 def test_initial_migration_builds_the_schema(tmp_path: Path) -> None:
     path = tmp_path / "fresh.db"
     with Engram(path) as engram:
-        assert engram.schema_version == 2
+        assert engram.schema_version == 3
 
     objects = _tables(path)
     assert {
@@ -92,7 +92,64 @@ def test_embedding_migration_upgrades_an_existing_database(
     monkeypatch.setattr(engram.db, "_discover_migrations", discover)
 
     with Engram(path, embedder=HashingEmbeddingProvider(dimensions=16)) as instance:
-        assert instance.schema_version == 2
+        assert instance.schema_version == 3
         assert instance.embed_pending("tenant-a") == 1
         result = instance.recall("tenant-a", "billing")[0]
         assert result.semantic_score is not None
+
+
+def test_embedding_identity_migration_keeps_hashing_vectors_valid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: Callable[..., Source],
+) -> None:
+    import sqlite3
+
+    from engram.embeddings import pack_vector
+    from engram.models import content_sha256
+
+    path = tmp_path / "identity.db"
+    discover = engram.db._discover_migrations
+    monkeypatch.setattr(
+        engram.db,
+        "_discover_migrations",
+        lambda: [migration for migration in discover() if migration.version <= 2],
+    )
+    provider = HashingEmbeddingProvider(dimensions=16)
+    with Engram(path) as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "Alice deploys billing",
+            source=source("billing"),
+        )
+        vector = provider.embed([memory.content])[0]
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO memory_embeddings
+                    (tenant_id, memory_id, model, dimensions, vector, content_sha256,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "tenant-a",
+                    memory.id,
+                    provider.model,
+                    16,
+                    pack_vector(vector),
+                    content_sha256(memory.content),
+                    "2026-01-01T00:00:00.000000Z",
+                    "2026-01-01T00:00:00.000000Z",
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(engram.db, "_discover_migrations", discover)
+    with Engram(path, embedder=provider) as instance:
+        response = instance.recall_with_diagnostics("tenant-a", "billing")
+        assert response.diagnostics.invalid_vectors == 0
+        assert response.diagnostics.semantic_candidates == 1
+        assert response.results[0].semantic_score is not None
