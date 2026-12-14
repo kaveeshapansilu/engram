@@ -23,12 +23,12 @@ index with a memory-themed README.
 
 ```
 src/engram/
-  api        -> Engram public methods (engine.py)
-  models.py  -> domain models, normalization, input contracts
-  db.py      -> connection pragmas, transactions, migrations
+  engine.py    -> public API and SQL
+  models.py    -> domain models, normalization, input contracts
+  db.py        -> connection pragmas, transactions, migrations
   retrieval.py -> query tokenization, FTS5 expressions, scoring
-  errors.py  -> public exception hierarchy
-  migrations/ -> numbered SQL migrations
+  errors.py    -> public exception hierarchy
+  migrations/  -> numbered SQL migrations
 ```
 
 SQL lives in `engine.py` on purpose. The schema is small, and the invariants

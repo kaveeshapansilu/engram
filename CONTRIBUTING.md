@@ -53,8 +53,8 @@ request. This project would rather stop than guess.
 ## Tests
 
 The suite covers persistence, retrieval, revisions, idempotency, contradictions,
-dependency invalidation, deletion, tenant isolation, malformed input, provider
-failure simulation, concurrency and property-based query handling.
+dependency invalidation, deletion, tenant isolation, malformed input, simulated
+write failures, concurrency and property-based query handling.
 
 Use `pytest.raises` with a specific Engram exception. Do not use bare `Exception`.
 Do not sleep in tests to simulate concurrency. Use barriers or threads with a
