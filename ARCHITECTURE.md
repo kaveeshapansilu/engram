@@ -150,28 +150,45 @@ supports it is auditable.
 
 Vectors live in a side table so a database written without a provider still opens
 and recalls lexically. A vector row is keyed by `(tenant_id, memory_id, model)`
-and stores dimensions, a float32 blob and the `content_sha256` it was built from.
-The hash is the freshness check. A stale row is ignored rather than trusted, and
-`embed_pending()` writes a replacement for the current model.
+and stores provider, revision, dimensions, a float32 blob and the
+`content_sha256` it was built from. The hash is the freshness check. A stale row
+is ignored rather than trusted, and `embed_pending()` writes a replacement for
+the current identity.
+
+The provider name and revision exist because a model id is not an identity. Two
+providers can serve `text-embedding-3-small`, a local model can be quantized
+differently across releases, and a dimension check catches none of that. Recall
+selects on model, provider, revision and dimensions, so a config change produces
+zero semantic candidates instead of silently mixing spaces. `embed_pending()`
+then fills the new identity in.
 
 `Engram(..., embedder=provider)` embeds on `remember()` and on content changes in
-`revise()`. Embedding happens before the write transaction so a provider failure
-leaves no partial memory and the write lock does not cover a network call. A
-content change whose provider call raced with another writer is embedded again
-inside the transaction, because a missing vector is worse than one extra call.
+`revise()`. Embedding happens before the write transaction so a provider call
+never holds the SQLite write lock and a provider failure leaves no partial
+memory. `revise()` re-reads the version inside the transaction and applies the
+patch only if it still matches, retrying a bounded number of times. A caller that
+pinned `expected_version` gets a `ConflictError` instead, because retrying a pinned
+write would silently overwrite someone else's assumption.
 
 Recall gets candidates from FTS5 and from an exact scan of the tenant's vectors
-for the configured model. The two ranked lists are fused with reciprocal rank
-fusion:
+for the configured identity. The two ranked lists are fused with weighted
+reciprocal rank fusion:
 
 ```
-score(id) = sum over lists of 1 / (60 + rank(id))
+score(id) = sum over lists of weight / (60 + rank(id))
 ```
 
-RRF is used because BM25 scores and cosine similarities do not share a scale and
-pretending otherwise produces a weights debate with no data behind it. The fused
-score is not returned as a probability. `lexical_score` and `semantic_score`
-remain available for inspection.
+Lexical is weight 1.0 and semantic is 0.6. RRF is used because BM25 scores and
+cosine similarities do not share a scale and pretending otherwise produces a
+weights debate with no data behind it. The fused score is not returned as a
+probability. `lexical_score` and `semantic_score` remain available for inspection.
+
+Fusion alone put prefix neighbours ahead of literal matches, because BM25
+rewards the shorter document and FTS5 prefix matching makes `service42` match
+`service420`. Exact token coverage is therefore added as a small bonus, both to
+the lexical score and to the fused score. It is a tie-break with a longer reach,
+not a second query language. Ties break on memory id so identical scores produce
+identical order.
 
 The vector scan is exact and keeps a bounded heap. No approximate index is used
 yet. The scan is linear and the benchmark shows it: thousands of vectors cost tens
@@ -183,6 +200,12 @@ back in through the vector path.
 
 Without a provider, or with `retrieval="lexical"`, recall takes the same code
 path as before. The lexical fallback is not a reduced mode; it is the baseline.
+If the provider raises during a hybrid query, recall answers lexically and marks
+the response degraded with a reason. `recall_with_diagnostics()` returns that
+record; `recall()` returns only results and skips the extra stale-vector count.
+`retrieval="semantic"` has no fallback and raises, because returning lexical
+results for a vector-only request would be a lie.
+
 
 ## Revisions, invalidation and deletion
 

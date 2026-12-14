@@ -42,6 +42,32 @@ earned its place yet.
 Acceptance: hybrid recall has a reproducible evaluation, lexical fallback is
 unchanged, and a missing embedding provider degrades instead of failing writes.
 
+## M1.1: Retrieval hardening (done)
+
+- Move provider calls out of write transactions. A slow model must not hold the
+  SQLite write lock, and a revision raced by another writer must retry instead
+  of overwriting a newer version.
+- Record provider, revision and dimensions next to each vector. A model name
+  alone cannot tell two providers apart, and a dimension check is not an
+  identity check.
+- Skip corrupt vectors and count them. Report stale vectors separately, and only
+  when the caller asks for diagnostics.
+- Degrade to lexical retrieval when the provider fails at query time, and say so
+  in `RecallDiagnostics` instead of raising.
+- Keep exact token matches ahead of prefix neighbours. FTS5 prefix matching is
+  useful and blunt; `service42` should not lose to `service420`.
+- Make ranking deterministic. Equal scores break by memory id, not by heap
+  insertion order.
+- Add a genuinely semantic local provider behind an optional extra, with
+  downloads off by default.
+- Add a labeled retrieval-quality evaluation beside the synthetic benchmark.
+
+Acceptance: all of the above has a test, the evaluation is reproducible offline,
+and the benchmark reports the tail latency rather than hiding it.
+
+Not done, and not claimed: approximate indexes, calibrated relevance thresholds,
+supersession of outdated facts, and evaluation on LoCoMo or LongMemEval.
+
 ## M2: Extraction and ingestion
 
 - LLM provider interface with structured outputs and timeouts.

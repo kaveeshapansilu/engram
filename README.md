@@ -165,8 +165,51 @@ memory and model, re-embeds on content changes, and ignores vectors whose stored
 content hash no longer matches. `embed_pending()` backfills a database that was
 written without a provider.
 
+Vectors also carry the provider name, a revision string and their dimensions.
+Changing any of those is a new identity, so an old vector is not reused by a new
+model that happens to share a name. `provider` and `revision` default to the
+model id and `"1"` for adapters that do not set them.
+
+For a real local model, use the optional sentence-transformers adapter. The extra
+is not installed by default and the model is not downloaded unless you say so:
+
+```bash
+uv sync --extra semantic
+```
+
+```python
+from engram import SentenceTransformerEmbeddingProvider
+
+provider = SentenceTransformerEmbeddingProvider(
+    "sentence-transformers/all-MiniLM-L6-v2",
+    allow_download=False,
+)
+```
+
 Call `recall(..., retrieval="lexical")` to bypass vectors for one query. If no
 provider is configured, that is already the only path, and writes still work.
+`retrieval="semantic"` skips lexical candidates entirely; it needs a provider and
+raises without one.
+
+### What recall reports
+
+`recall()` returns results. `recall_with_diagnostics()` returns the same ranking
+plus a record of what actually happened:
+
+```python
+response = engram.recall_with_diagnostics("user:alice", "billing deploy")
+print(response.diagnostics.strategy)  # "hybrid" or "lexical"
+print(response.diagnostics.degraded)  # provider failed, lexical used
+print(response.diagnostics.semantic_candidates)
+print(response.diagnostics.stale_vectors)  # None unless diagnostics asked
+```
+
+If the embedding provider raises during a hybrid query, recall answers from the
+lexical index and sets `degraded` with a reason. Retrieval is read-only; a model
+outage should not take the store down. Writes still fail loudly, because a memory
+written without its vector is a silent gap. Corrupt stored vectors and vectors
+whose content hash no longer matches are skipped and counted, never trusted.
+
 
 ## Core ideas
 
@@ -216,6 +259,7 @@ database.
 | `remember(...)` | Store a memory with provenance and optional idempotency key |
 | `get(tenant, id)` | Fetch one memory by id |
 | `recall(tenant, query, ...)` | Lexical or hybrid search with filters and ranking |
+| `recall_with_diagnostics(...)` | Same ranking plus strategy, identity and degradation details |
 | `revise(tenant, id, patch, ...)` | Create a new version, optionally cascading |
 | `invalidate(tenant, id, ...)` | Retire a memory and its dependents |
 | `forget(tenant, id, ...)` | Hard-delete a memory |
@@ -243,6 +287,7 @@ uv run ruff format --check .
 uv run mypy
 uv run pytest
 uv run python benchmarks/bench.py --count 1000 --queries 100
+uv run python benchmarks/retrieval_eval.py --providers lexical,hashing
 ```
 
 The design decisions and their tradeoffs live in

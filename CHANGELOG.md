@@ -3,6 +3,43 @@
 All notable changes are recorded here. The format follows Keep a Changelog and
 the project uses semantic versioning once there is a stable public API.
 
+## Unreleased
+
+Retrieval hardening. The package is not published.
+
+### Added
+
+- `RecallDiagnostics` and `recall_with_diagnostics()`, reporting the requested and
+  actual strategy, embedding identity, candidate counts, stale and invalid vector
+  counts, and degradation reason
+- `provider` and `revision` columns on `memory_embeddings` (schema version 3), so
+  two providers using the same model name cannot share vectors
+- `SentenceTransformerEmbeddingProvider` behind the optional
+  `engram-memory[semantic]` extra, with downloads disabled by default
+- `retrieval="semantic"` for vector-only recall, useful for honest evaluation
+  rather than for production defaults
+- A labeled retrieval-quality evaluation in `benchmarks/retrieval_eval.py`
+
+### Changed
+
+- `revise()` probes and embeds outside the write transaction, then applies a
+  version-checked update with bounded retries. A pinned `expected_version`
+  conflict is still raised, not retried.
+- `recall()` degrades to lexical retrieval when the provider fails at query time
+  and records why. `retrieval="semantic"` still raises, because there is no
+  meaningful fallback.
+- Lexical and fused ranking break score ties by memory id. Identical scores now
+  produce identical order across runs.
+- Exact token coverage boosts literal matches over prefix neighbours, and
+  reciprocal rank fusion accepts optional weights.
+
+### Fixed
+
+- Corrupt, non-finite and zero-length stored vectors are skipped and counted
+  instead of failing the whole recall.
+- Vectors whose content hash no longer matches the memory are excluded from the
+  semantic candidate list and counted as stale.
+
 ## 0.2.0 - 2026-12-15
 
 Hybrid retrieval. The package is not published.
