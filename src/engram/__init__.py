@@ -1,9 +1,15 @@
 """Engram: local-first memory for AI agents."""
 
+from engram.embeddings import (
+    CallableEmbeddingProvider,
+    EmbeddingProvider,
+    HashingEmbeddingProvider,
+)
 from engram.engine import Engram
 from engram.errors import (
     ConflictError,
     CycleError,
+    EmbeddingError,
     EngramError,
     IdempotencyConflictError,
     InvalidInputError,
@@ -29,18 +35,23 @@ from engram.models import (
     Resolution,
     Source,
 )
+from engram.retrieval import RetrievalStrategy
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AuditEvent",
+    "CallableEmbeddingProvider",
     "ConflictError",
     "Contradiction",
     "CycleError",
+    "EmbeddingError",
+    "EmbeddingProvider",
     "Engram",
     "EngramError",
     "Evidence",
     "EvidenceKind",
+    "HashingEmbeddingProvider",
     "IdempotencyConflictError",
     "InvalidInputError",
     "InvalidQueryError",
@@ -56,6 +67,7 @@ __all__ = [
     "NotFoundError",
     "RecallResult",
     "Resolution",
+    "RetrievalStrategy",
     "Source",
     "StorageError",
 ]

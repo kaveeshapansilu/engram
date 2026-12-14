@@ -19,6 +19,10 @@ class InvalidQueryError(InvalidInputError):
     """The recall query cannot be turned into a safe lexical query."""
 
 
+class EmbeddingError(EngramError):
+    """An embedding provider failed or returned an unusable vector."""
+
+
 class NotFoundError(EngramError):
     """The requested memory does not exist in this tenant."""
 

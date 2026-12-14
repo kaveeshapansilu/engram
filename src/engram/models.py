@@ -9,7 +9,7 @@ import unicodedata
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -19,9 +19,11 @@ MAX_EVIDENCE_CHARS = 20_000
 MAX_TAGS = 32
 MAX_TAG_CHARS = 64
 MAX_METADATA_BYTES = 32_768
+MAX_EMBEDDING_DIMENSIONS = 4_096
 
 TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 
 
 class MemoryKind(StrEnum):
@@ -169,6 +171,27 @@ def validate_memory_id(value: str) -> str:
     if not memory_id or len(memory_id) > 128 or "\x00" in memory_id:
         raise ValueError("memory id must be 1-128 characters")
     return memory_id
+
+
+def validate_model_id(value: str) -> str:
+    if not isinstance(value, str) or not MODEL_RE.fullmatch(value):
+        raise ValueError(
+            "embedding model must be 1-128 chars, start alphanumeric, and use only "
+            "letters, digits, '.', '_', ':', '/' or '-'"
+        )
+    return value
+
+
+def validate_dimensions(value: int) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 1 <= value <= MAX_EMBEDDING_DIMENSIONS
+    ):
+        raise ValueError(
+            f"embedding dimensions must be an integer between 1 and {MAX_EMBEDDING_DIMENSIONS}"
+        )
+    return value
 
 
 def normalize_metadata(value: dict[str, Any]) -> dict[str, Any]:
@@ -386,6 +409,9 @@ class RecallResult(BaseModel):
     score: float
     matched_terms: tuple[str, ...]
     evidence: tuple[Evidence, ...]
+    strategy: Literal["lexical", "hybrid"] = "lexical"
+    lexical_score: float | None = None
+    semantic_score: float | None = None
 
 
 class AuditEvent(BaseModel):

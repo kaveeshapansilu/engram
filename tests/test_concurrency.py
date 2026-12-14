@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -171,3 +172,45 @@ def test_failed_idempotency_conflict_leaves_state_unchanged(
     after = engram.stats("tenant-a")
     assert after == before
     assert len(engram.audit("tenant-a", limit=500)) == audit_before
+
+
+def test_concurrent_hybrid_writes_embed_every_memory(
+    tmp_path: Path,
+    source: Callable[..., Source],
+) -> None:
+    import sqlite3
+
+    from engram import HashingEmbeddingProvider
+
+    path = tmp_path / "hybrid.db"
+    with Engram(path, embedder=HashingEmbeddingProvider(dimensions=64)) as instance:
+
+        def worker(worker_id: int) -> None:
+            for index in range(8):
+                instance.remember(
+                    "tenant-a",
+                    f"worker {worker_id} retrieval fact {index}",
+                    source=source(f"quote {worker_id} {index}"),
+                )
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(worker, range(8)))
+
+        assert instance.stats("tenant-a").total == 64
+
+    conn = sqlite3.connect(path)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM memory_embeddings WHERE tenant_id = 'tenant-a'"
+        ).fetchone()[0]
+        mismatched = conn.execute(
+            """
+            SELECT COUNT(*) FROM memory_embeddings AS e
+            JOIN memories AS m ON m.tenant_id = e.tenant_id AND m.id = e.memory_id
+            WHERE e.content_sha256 != m.content_sha256
+            """
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 64
+    assert mismatched == 0

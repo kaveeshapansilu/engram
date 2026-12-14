@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import math
 import unicodedata
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from engram import CycleError, Engram, InvalidQueryError, Source
+from engram.embeddings import HashingEmbeddingProvider
 from engram.models import normalize_tags
 from engram.retrieval import extract_terms
 
@@ -101,3 +103,13 @@ def test_cycle_rejections_never_create_links(pairs: list[tuple[int, int]]) -> No
         assert engram.stats("tenant-a").dependencies == expected
     finally:
         engram.close()
+
+
+@given(st.text(max_size=120))
+@SETTINGS
+def test_hashing_vectors_are_deterministic_and_unit_length(text: str) -> None:
+    provider = HashingEmbeddingProvider(dimensions=8)
+    (vector,) = provider.embed([text])
+    assert vector == provider.embed([text])[0]
+    assert len(vector) == 8
+    assert math.isclose(math.sumprod(vector, vector), 1.0, rel_tol=1e-5)

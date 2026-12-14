@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from engram import (
+    EmbeddingError,
+    Engram,
+    HashingEmbeddingProvider,
+    InvalidInputError,
+    MemoryKind,
+    Source,
+)
+from engram.embeddings import reciprocal_rank_fusion
+
+
+def _engram(path: Path, *, dimensions: int = 128, model: str | None = None) -> Engram:
+    return Engram(
+        path,
+        embedder=HashingEmbeddingProvider(dimensions=dimensions, model=model),
+    )
+
+
+def _source(label: str) -> Source:
+    return Source(kind="conversation", id=f"src-{label}", quote=label)
+
+
+def test_rrf_agrees_on_shared_results() -> None:
+    scores = reciprocal_rank_fusion(
+        [
+            ["a", "b", "c"],
+            ["b", "d", "a"],
+        ]
+    )
+    assert scores["a"] == pytest.approx(1 / 61 + 1 / 63)
+    assert scores["b"] == pytest.approx(1 / 62 + 1 / 61)
+    assert scores["b"] > scores["a"] > scores["c"]
+    assert scores["d"] == pytest.approx(1 / 62)
+
+
+def test_rrf_dedupes_within_a_ranking_and_validates_k() -> None:
+    scores = reciprocal_rank_fusion([["a", "a", "b"]])
+    assert scores.keys() == {"a", "b"}
+    assert scores["a"] == pytest.approx(1 / 61)
+    assert scores["b"] == pytest.approx(1 / 62)
+    for k in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="k must be a positive integer"):
+            reciprocal_rank_fusion([["a"]], k=k)  # type: ignore[arg-type]
+
+
+def test_hybrid_finds_what_lexical_misses(tmp_path: Path) -> None:
+    with _engram(tmp_path / "memory.db") as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "The kubernetes cluster upgrade happens on Friday",
+            source=_source("cluster upgrade"),
+            tags=["ops"],
+        )
+
+        assert instance.recall("tenant-a", "kubernetse", retrieval="lexical") == []
+
+        (result,) = instance.recall("tenant-a", "kubernetse")
+        assert result.memory.id == memory.id
+        assert result.strategy == "hybrid"
+        assert result.lexical_score is None
+        assert result.semantic_score is not None
+        assert result.semantic_score > 0.0
+
+
+def test_hybrid_keeps_lexical_scores_for_matches(tmp_path: Path) -> None:
+    with _engram(tmp_path / "memory.db") as instance:
+        instance.remember(
+            "tenant-a",
+            "The deploy window is Friday",
+            source=_source("deploy window"),
+        )
+        (result,) = instance.recall("tenant-a", "deploy window")
+        assert result.lexical_score is not None
+        assert result.semantic_score is not None
+        assert result.score > 0.0
+
+
+def test_hybrid_respects_tenant_and_filters(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    with _engram(path) as instance:
+        invalidated = instance.remember(
+            "tenant-a",
+            "The kubernetes cluster upgrade happens on Friday",
+            source=_source("cluster upgrade"),
+            tags=["ops"],
+        )
+        expired = instance.remember(
+            "tenant-a",
+            "The kubernetes control plane rotates certificates",
+            source=_source("control plane"),
+            tags=["ops"],
+            expires_at=datetime.now(UTC) - timedelta(days=1),
+        )
+        other_kind = instance.remember(
+            "tenant-b",
+            "The kubernetes dashboard lives in Grafana",
+            kind=MemoryKind.EPISODIC,
+            source=_source("dashboard"),
+            tags=["observability"],
+        )
+        instance.invalidate("tenant-a", invalidated.id)
+
+        assert instance.recall("tenant-a", "kubernetse") == []
+        assert [
+            r.memory.id for r in instance.recall("tenant-a", "kubernetse", include_inactive=True)
+        ] == [invalidated.id]
+        assert [
+            r.memory.id for r in instance.recall("tenant-a", "kubernetse", include_expired=True)
+        ] == [expired.id]
+        assert instance.recall("tenant-b", "kubernetse")[0].memory.id == other_kind.id
+        assert instance.recall("tenant-b", "kubernetse", kinds=[MemoryKind.SEMANTIC]) == []
+        assert instance.recall("tenant-b", "kubernetse", tags=["operations"]) == []
+        assert [
+            r.memory.id for r in instance.recall("tenant-b", "kubernetse", tags=["observability"])
+        ] == [other_kind.id]
+
+
+def test_min_similarity_drops_weak_semantic_candidates(tmp_path: Path) -> None:
+    with _engram(tmp_path / "memory.db") as instance:
+        instance.remember(
+            "tenant-a",
+            "The kubernetes cluster upgrade happens on Friday",
+            source=_source("cluster upgrade"),
+        )
+        assert instance.recall("tenant-a", "kubernetse", min_similarity=0.99) == []
+        assert instance.recall("tenant-a", "kubernetse", min_similarity=0.0)
+
+        for value in (2.0, -2.0, float("nan"), True, "0.5"):
+            with pytest.raises(InvalidInputError, match="min_similarity"):
+                instance.recall("tenant-a", "kubernetse", min_similarity=value)  # type: ignore[arg-type]
+
+
+def test_hybrid_rejects_unknown_retrieval_mode(tmp_path: Path) -> None:
+    with (
+        _engram(tmp_path / "memory.db") as instance,
+        pytest.raises(InvalidInputError, match="retrieval"),
+    ):
+        instance.recall("tenant-a", "tea", retrieval="vector")  # type: ignore[arg-type]
+
+
+def test_lexical_ranking_is_unchanged_by_an_embedder(tmp_path: Path) -> None:
+    corpus = [
+        "Alice deploys the billing service to Fly.io",
+        "Bob deploys a Rust service to AWS",
+        "The billing dashboard lives in Grafana",
+        "Alice writes Python services for the platform team",
+    ]
+    plain_path = tmp_path / "plain.db"
+    with Engram(plain_path) as plain:
+        for index, content in enumerate(corpus):
+            plain.remember("tenant-a", content, source=_source(f"plain-{index}"))
+        plain_ids = [result.memory.content for result in plain.recall("tenant-a", "billing deploy")]
+
+    with _engram(tmp_path / "hybrid.db") as hybrid:
+        for index, content in enumerate(corpus):
+            hybrid.remember("tenant-a", content, source=_source(f"hybrid-{index}"))
+        hybrid_ids = [
+            result.memory.content
+            for result in hybrid.recall("tenant-a", "billing deploy", retrieval="lexical")
+        ]
+        assert hybrid_ids == plain_ids
+
+        for result in hybrid.recall("tenant-a", "billing deploy"):
+            assert result.strategy == "hybrid"
+
+
+def test_hybrid_access_tracking_counts_returned_results(tmp_path: Path) -> None:
+    with _engram(tmp_path / "memory.db") as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "The kubernetes cluster upgrade happens on Friday",
+            source=_source("cluster upgrade"),
+        )
+        results = instance.recall("tenant-a", "kubernetse")
+        assert [result.memory.id for result in results] == [memory.id]
+        assert instance.get("tenant-a", memory.id).access_count == 1
+
+        instance.recall("tenant-a", "kubernetse", track_access=False)
+        assert instance.get("tenant-a", memory.id).access_count == 1
+
+
+def test_provider_failure_during_recall_leaves_access_counts_alone(tmp_path: Path) -> None:
+    class ToggleProvider:
+        model = "toggle"
+        dimensions = 4
+        fail = False
+
+        def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
+            if self.fail:
+                raise RuntimeError("down")
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    provider = ToggleProvider()
+    with Engram(tmp_path / "memory.db", embedder=provider) as instance:
+        memory = instance.remember("tenant-a", "billing fact", source=_source("billing"))
+        provider.fail = True
+        with pytest.raises(EmbeddingError, match="down"):
+            instance.recall("tenant-a", "billing")
+        assert instance.get("tenant-a", memory.id).access_count == 0

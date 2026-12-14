@@ -15,6 +15,7 @@ MAX_QUERY_TERMS = 32
 RECENCY_HALF_LIFE_DAYS = 30.0
 
 QueryMode = Literal["any", "all"]
+RetrievalStrategy = Literal["lexical", "hybrid"]
 
 
 def extract_terms(text: str, *, limit: int | None = None) -> tuple[str, ...]:

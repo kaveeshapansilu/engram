@@ -24,18 +24,21 @@ type error is not done.
 4. Content changes create a version. No silent overwrites.
 5. Dependency links are cycle-checked before insertion and cascade invalidation
    is cycle-safe.
-6. Deletion removes memory content, evidence and versions. Audit keeps ids and
-   hashes only.
+6. Deletion removes memory content, evidence, versions and vectors. Audit keeps
+   ids and hashes only.
 7. Writes are transactional. A failure must leave no partial memory.
 8. No telemetry, no hidden network calls, no credentials in the core.
 9. FTS input is tokenized and quoted. Never interpolate caller text into SQL.
-10. Do not weaken an invariant to make a feature easier. Rework the feature.
+10. Embeddings are derived data. Store them outside `memories`, key them by
+    model, and ignore any vector whose content hash no longer matches.
+11. Do not weaken an invariant to make a feature easier. Rework the feature.
 
 ## Repository map
 
 - `src/engram/engine.py`: public API and SQL
 - `src/engram/models.py`: Pydantic models and normalization
 - `src/engram/db.py`: connection, pragmas, migrations
+- `src/engram/embeddings.py`: provider protocol, hashing embedder, vector math
 - `src/engram/retrieval.py`: query construction and scoring
 - `src/engram/migrations/`: append-only SQL migrations
 - `tests/`: behavior, isolation, concurrency and properties
@@ -94,6 +97,7 @@ accounts or external services on the project's behalf.
 
 ## Current state
 
-The foundation engine is implemented and tested. Semantic retrieval, extraction,
-consolidation, a server, MCP and a dashboard are not. Check `ROADMAP.md` before
-starting work and update this file only when the invariants change.
+The foundation engine and M1 hybrid retrieval are implemented and tested.
+Extraction, consolidation, a server, MCP and a dashboard are not. The vector scan
+is exact and intentionally unindexed. Check `ROADMAP.md` before starting work and
+update this file only when the invariants change.

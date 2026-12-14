@@ -7,18 +7,29 @@ without making the invariants easier to see.
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import RLock
 from typing import Any, cast
 
 from engram.db import Database
+from engram.embeddings import (
+    EmbeddingProvider,
+    dot_from_blob,
+    normalize_vector,
+    pack_vector,
+    reciprocal_rank_fusion,
+)
 from engram.errors import (
     ConflictError,
     CycleError,
+    EmbeddingError,
     IdempotencyConflictError,
     InvalidInputError,
     InvalidStateError,
@@ -49,13 +60,16 @@ from engram.models import (
     to_db_timestamp,
     utc_now,
     validate_actor,
+    validate_dimensions,
     validate_idempotency_key,
     validate_memory_id,
+    validate_model_id,
     validate_reason,
     validate_tenant_id,
 )
 from engram.retrieval import (
     QueryMode,
+    RetrievalStrategy,
     build_match_query,
     extract_terms,
     query_terms,
@@ -67,6 +81,17 @@ DEFAULT_RECALL_LIMIT = 10
 MAX_RECALL_LIMIT = 100
 MAX_FETCH_MULTIPLIER = 4
 MAX_FETCH_ROWS = 400
+RRF_CANDIDATE_FLOOR = 25
+DEFAULT_MIN_SIMILARITY = 0.0
+MAX_EMBED_BATCH = 256
+
+
+@dataclass(frozen=True)
+class _ScoredMemory:
+    memory: Memory
+    score: float
+    lexical_score: float | None = None
+    semantic_score: float | None = None
 
 
 class Engram:
@@ -76,7 +101,19 @@ class Engram:
     short-lived processes.
     """
 
-    def __init__(self, path: str | Path = "engram.db", *, busy_timeout_ms: int = 5_000) -> None:
+    def __init__(
+        self,
+        path: str | Path = "engram.db",
+        *,
+        busy_timeout_ms: int = 5_000,
+        embedder: EmbeddingProvider | None = None,
+    ) -> None:
+        self._embed_lock = RLock()
+        self._embedder = embedder
+        self._embedding_model: str | None = None
+        self._embedding_dimensions: int | None = None
+        if embedder is not None:
+            self._embedding_model, self._embedding_dimensions = self._embedder_config(embedder)
         self._db = Database(path, busy_timeout_ms=busy_timeout_ms)
 
     @property
@@ -86,6 +123,11 @@ class Engram:
     @property
     def schema_version(self) -> int:
         return self._db.schema_version()
+
+    @property
+    def embedding_model(self) -> str | None:
+        """The model name vectors are stored under, or None for lexical only."""
+        return self._embedding_model
 
     def close(self) -> None:
         self._db.close()
@@ -134,7 +176,28 @@ class Engram:
         occurrence = observed or source.observed_at.astimezone(UTC)
         expiry = self._aware(expires_at, "expires_at") if expires_at else None
         key = self._idempotency_key(idempotency_key)
+        digest = content_sha256(text)
 
+        # Check before embedding so replaying an ingestion key does not call the
+        # provider again.
+        if key is not None:
+            with self._db.read() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM memories WHERE tenant_id = ? AND idempotency_key = ?",
+                    (tenant, key),
+                ).fetchone()
+            if existing is not None:
+                if existing["content_sha256"] != digest:
+                    raise IdempotencyConflictError(
+                        f"idempotency key {key!r} was already used for different content"
+                    )
+                return self._memory_from_row(existing)
+
+        # Embed before the write transaction. A provider failure must not leave a
+        # memory without its vector, and the write lock should not cover a network
+        # call. A concurrent writer with the same key is handled inside the
+        # transaction below.
+        vector = self._embed_texts([text])[0] if self._embedder is not None else None
         now = utc_now()
         memory = Memory(
             tenant_id=tenant,
@@ -218,6 +281,15 @@ class Engram:
                 },
                 created_at=now,
             )
+            if vector is not None:
+                self._store_embedding(
+                    conn,
+                    tenant=tenant,
+                    memory_id=memory.id,
+                    content_hash=digest,
+                    vector=vector,
+                    now=now,
+                )
         return memory
 
     def revise(
@@ -252,6 +324,33 @@ class Engram:
         if source is not None:
             source = self._source(source)
 
+        fields = patch.model_fields_set
+        patched_content = (
+            self._content(patch.content)
+            if "content" in fields and patch.content is not None
+            else None
+        )
+        vector: tuple[float, ...] | None = None
+        if patched_content is not None and source is not None and self._embedder is not None:
+            # Validate state before spending a provider call, and embed outside
+            # the write transaction. The transaction below repeats these checks
+            # because another writer may have moved the row in the meantime.
+            with self._db.read() as conn:
+                probe_row = self._fetch_memory_row(conn, tenant, memory_id)
+                if probe_row is None:
+                    raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
+                probe = self._memory_from_row(probe_row)
+                if probe.status is not MemoryStatus.ACTIVE:
+                    raise InvalidStateError(
+                        f"memory {memory_id!r} is {probe.status.value} and cannot be revised"
+                    )
+                if expected_version is not None and probe.version != expected_version:
+                    raise ConflictError(
+                        f"expected version {expected_version}, found {probe.version}"
+                    )
+            if patched_content != probe.content:
+                vector = self._embed_texts([patched_content])[0]
+
         now = utc_now()
         with self._db.write() as conn:
             row = self._fetch_memory_row(conn, tenant, memory_id)
@@ -265,12 +364,11 @@ class Engram:
             if expected_version is not None and current.version != expected_version:
                 raise ConflictError(f"expected version {expected_version}, found {current.version}")
 
-            fields = patch.model_fields_set
             new_content = current.content
             if "content" in fields:
-                if patch.content is None:
+                if patched_content is None:
                     raise InvalidInputError("content cannot be None")
-                new_content = self._content(patch.content)
+                new_content = patched_content
             new_kind = current.kind
             if "kind" in fields:
                 if patch.kind is None:
@@ -337,6 +435,11 @@ class Engram:
 
             if "content" in changed and source is None:
                 raise InvalidInputError("a content change needs evidence from a new source")
+            if "content" in changed and self._embedder is not None and vector is None:
+                # Rare race: the row changed between the pre-check and this
+                # transaction. Pay the provider call here rather than store a
+                # memory whose vector is missing.
+                vector = self._embed_texts([new_content])[0]
 
             revised = current.model_copy(
                 update={
@@ -378,6 +481,15 @@ class Engram:
             if source is not None:
                 self._insert_evidence(conn, revised, source, now)
             self._insert_version(conn, revised, actor=actor, reason=reason, created_at=now)
+            if "content" in changed and vector is not None:
+                self._store_embedding(
+                    conn,
+                    tenant=tenant,
+                    memory_id=memory_id,
+                    content_hash=content_sha256(revised.content),
+                    vector=vector,
+                    now=now,
+                )
             invalidated: list[str] = []
             if cascade:
                 invalidated = self._cascade_invalidate(
@@ -503,6 +615,119 @@ class Engram:
                 },
                 created_at=now,
             )
+
+    def embed_pending(
+        self,
+        tenant_id: str,
+        *,
+        batch_size: int = 32,
+        include_inactive: bool = False,
+        actor: str = "api",
+    ) -> int:
+        """Embed memories that lack a current vector for the configured model.
+
+        Batches commit independently. If the provider fails halfway, earlier
+        batches stay indexed, memory rows are untouched, and the caller can run
+        the method again to continue. Returns the number of vectors written.
+        """
+        tenant = self._tenant(tenant_id)
+        if self._embedder is None:
+            raise InvalidStateError("no embedding provider is configured")
+        if (
+            not isinstance(batch_size, int)
+            or isinstance(batch_size, bool)
+            or not 1 <= batch_size <= MAX_EMBED_BATCH
+        ):
+            raise InvalidInputError(
+                f"batch_size must be an integer between 1 and {MAX_EMBED_BATCH}"
+            )
+        if not isinstance(include_inactive, bool):
+            raise InvalidInputError("include_inactive must be a boolean")
+        actor = self._actor(actor)
+        model = cast(str, self._embedding_model)
+        dimensions = cast(int, self._embedding_dimensions)
+        status_clause = "" if include_inactive else "AND m.status = 'active'"
+        query = f"""
+            SELECT m.id, m.content, m.content_sha256, m.created_at
+            FROM memories AS m
+            WHERE m.tenant_id = ?
+              {status_clause}
+              AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?))
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_embeddings AS e
+                  WHERE e.tenant_id = m.tenant_id
+                    AND e.memory_id = m.id
+                    AND e.model = ?
+                    AND e.dimensions = ?
+                    AND e.content_sha256 = m.content_sha256
+              )
+            ORDER BY m.created_at ASC, m.id ASC
+            LIMIT ?
+            """  # noqa: S608 - status_clause is a fixed internal string
+
+        embedded = 0
+        cursor_created = ""
+        cursor_id = ""
+        while True:
+            with self._db.read() as conn:
+                rows = conn.execute(
+                    query,
+                    (
+                        tenant,
+                        cursor_created,
+                        cursor_created,
+                        cursor_id,
+                        model,
+                        dimensions,
+                        batch_size,
+                    ),
+                ).fetchall()
+            if not rows:
+                break
+
+            vectors = self._embed_texts([str(row["content"]) for row in rows])
+            now = utc_now()
+            with self._db.write() as conn:
+                for row, vector in zip(rows, vectors, strict=True):
+                    current = conn.execute(
+                        """
+                        SELECT content_sha256 FROM memories
+                        WHERE tenant_id = ? AND id = ?
+                        """,
+                        (tenant, str(row["id"])),
+                    ).fetchone()
+                    if current is None or current["content_sha256"] != row["content_sha256"]:
+                        continue
+                    self._store_embedding(
+                        conn,
+                        tenant=tenant,
+                        memory_id=str(row["id"]),
+                        content_hash=str(row["content_sha256"]),
+                        vector=vector,
+                        now=now,
+                    )
+                    embedded += 1
+
+            last = rows[-1]
+            cursor_created = str(last["created_at"])
+            cursor_id = str(last["id"])
+
+        if embedded:
+            with self._db.write() as conn:
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="embeddings.backfilled",
+                    memory_id=None,
+                    actor=actor,
+                    detail={
+                        "model": model,
+                        "count": embedded,
+                        "include_inactive": include_inactive,
+                    },
+                    created_at=utc_now(),
+                )
+        return embedded
 
     def link(
         self,
@@ -719,21 +944,31 @@ class Engram:
         kinds: Iterable[MemoryKind | str] | None = None,
         tags: Iterable[str] = (),
         mode: QueryMode = "any",
+        retrieval: RetrievalStrategy = "hybrid",
+        min_similarity: float = DEFAULT_MIN_SIMILARITY,
         include_inactive: bool = False,
         include_expired: bool = False,
         since: datetime | None = None,
         until: datetime | None = None,
         track_access: bool = True,
     ) -> list[RecallResult]:
-        """Search active memories using SQLite FTS5, then apply small recency and
-        importance boosts.
+        """Search memories with FTS5, optionally fused with vector candidates.
 
-        ``mode="all"`` requires every query term. ``mode="any"`` is the default.
+        Hybrid retrieval needs an embedder. Without one, or with
+        ``retrieval="lexical"``, this is the same lexical path as before. Vector
+        candidates are ranked by cosine similarity and fused with reciprocal rank
+        fusion. ``min_similarity`` drops weak vector candidates before fusion;
+        the default keeps only positive similarity.
+
+        ``mode="all"`` requires every lexical query term. ``mode="any"`` is the
+        default. Semantic ranking always uses the whole query.
         """
         tenant = self._tenant(tenant_id)
         terms = query_terms(query)
         if mode not in ("any", "all"):
             raise InvalidInputError("mode must be 'any' or 'all'")
+        if retrieval not in ("lexical", "hybrid"):
+            raise InvalidInputError("retrieval must be 'lexical' or 'hybrid'")
         limit = self._limit(limit)
         kind_values = self._kind_filter(kinds)
         tag_values = self._tags(tags)
@@ -743,21 +978,30 @@ class Engram:
             raise InvalidInputError("include_expired must be a boolean")
         if not isinstance(track_access, bool):
             raise InvalidInputError("track_access must be a boolean")
+        min_similarity = self._similarity(min_similarity)
         since_dt = self._aware(since, "since") if since else None
         until_dt = self._aware(until, "until") if until else None
         if since_dt is not None and until_dt is not None and since_dt > until_dt:
             raise InvalidInputError("since must not be after until")
 
+        use_hybrid = retrieval == "hybrid" and self._embedder is not None
+        strategy: RetrievalStrategy = "hybrid" if use_hybrid else "lexical"
+        query_vector = self._embed_texts([query])[0] if use_hybrid else None
+
         now = utc_now()
         match = build_match_query(terms, mode=mode)
         fetch_limit = min(limit * MAX_FETCH_MULTIPLIER, MAX_FETCH_ROWS)
+        candidate_limit = min(
+            max(limit * MAX_FETCH_MULTIPLIER, RRF_CANDIDATE_FLOOR),
+            MAX_FETCH_ROWS,
+        )
 
         with self._db.read() as conn:
-            rows, evidence = self._collect_recall(
+            lexical = self._lexical_candidates(
                 conn,
                 tenant=tenant,
                 match=match,
-                fetch_limit=fetch_limit,
+                limit=candidate_limit if use_hybrid else fetch_limit,
                 kinds=kind_values,
                 tags=tag_values,
                 include_inactive=include_inactive,
@@ -766,31 +1010,27 @@ class Engram:
                 until=until_dt,
                 now=now,
             )
-
-        candidates: list[tuple[Memory, float, tuple[str, ...]]] = []
-        for row in rows:
-            memory = self._memory_from_row(row)
-            content_terms = set(extract_terms(memory.content, limit=10_000))
-            tag_terms = set(extract_terms(" ".join(memory.tags)))
-            matched = tuple(
-                term
-                for term in terms
-                if any(term_matches(term, candidate) for candidate in content_terms | tag_terms)
-            )
-            candidates.append(
-                (
-                    memory,
-                    relevance_score(
-                        float(row["bm25_rank"]),
-                        importance=memory.importance,
-                        occurred_at=memory.occurred_at,
-                        now=now,
-                    ),
-                    matched,
+            if use_hybrid:
+                semantic = self._semantic_candidates(
+                    conn,
+                    tenant=tenant,
+                    query_vector=cast(tuple[float, ...], query_vector),
+                    limit=candidate_limit,
+                    min_similarity=min_similarity,
+                    kinds=kind_values,
+                    tags=tag_values,
+                    include_inactive=include_inactive,
+                    include_expired=include_expired,
+                    since=since_dt,
+                    until=until_dt,
+                    now=now,
                 )
+                candidates = self._fuse(lexical, semantic, limit)
+            else:
+                candidates = lexical[:limit]
+            evidence = self._evidence_map(
+                conn, tenant, [candidate.memory.id for candidate in candidates]
             )
-        candidates.sort(key=lambda item: item[1], reverse=True)
-        candidates = candidates[:limit]
 
         if track_access and candidates:
             with self._db.write() as conn:
@@ -800,30 +1040,37 @@ class Engram:
                     SET access_count = access_count + 1, last_accessed_at = ?
                     WHERE tenant_id = ? AND id = ?
                     """,
-                    [(to_db_timestamp(now), tenant, memory.id) for memory, _, _ in candidates],
+                    [
+                        (to_db_timestamp(now), tenant, candidate.memory.id)
+                        for candidate in candidates
+                    ],
                 )
             candidates = [
-                (
-                    memory.model_copy(
+                _ScoredMemory(
+                    memory=candidate.memory.model_copy(
                         update={
-                            "access_count": memory.access_count + 1,
+                            "access_count": candidate.memory.access_count + 1,
                             "last_accessed_at": now,
                         }
                     ),
-                    score,
-                    matched,
+                    score=candidate.score,
+                    lexical_score=candidate.lexical_score,
+                    semantic_score=candidate.semantic_score,
                 )
-                for memory, score, matched in candidates
+                for candidate in candidates
             ]
 
         return [
             RecallResult(
-                memory=memory,
-                score=score,
-                matched_terms=matched,
-                evidence=evidence.get(memory.id, ()),
+                memory=candidate.memory,
+                score=candidate.score,
+                matched_terms=self._matched_terms(candidate.memory, terms),
+                evidence=evidence.get(candidate.memory.id, ()),
+                strategy=strategy,
+                lexical_score=candidate.lexical_score,
+                semantic_score=candidate.semantic_score,
             )
-            for memory, score, matched in candidates
+            for candidate in candidates
         ]
 
     def evidence(self, tenant_id: str, memory_id: str) -> tuple[Evidence, ...]:
@@ -976,13 +1223,10 @@ class Engram:
     # Internal SQL helpers
     # ------------------------------------------------------------------
 
-    def _collect_recall(
+    def _recall_filters(
         self,
-        conn: sqlite3.Connection,
         *,
         tenant: str,
-        match: str,
-        fetch_limit: int,
         kinds: tuple[MemoryKind, ...] | None,
         tags: tuple[str, ...],
         include_inactive: bool,
@@ -990,31 +1234,57 @@ class Engram:
         since: datetime | None,
         until: datetime | None,
         now: datetime,
-    ) -> tuple[list[sqlite3.Row], dict[str, tuple[Evidence, ...]]]:
-        where = ["memory_fts MATCH ?", "m.tenant_id = ?"]
-        params: list[Any] = [match, tenant]
+    ) -> tuple[list[str], list[Any]]:
+        clauses = ["m.tenant_id = ?"]
+        params: list[Any] = [tenant]
         if not include_inactive:
-            where.append("m.status = 'active'")
+            clauses.append("m.status = 'active'")
         if not include_expired:
-            where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+            clauses.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(to_db_timestamp(now))
         if kinds:
             placeholders = ", ".join("?" for _ in kinds)
-            where.append(f"m.kind IN ({placeholders})")
+            clauses.append(f"m.kind IN ({placeholders})")
             params.extend(kind.value for kind in kinds)
         for tag in tags:
-            where.append(
+            clauses.append(
                 "EXISTS (SELECT 1 FROM json_each(m.tags) AS tag_value WHERE tag_value.value = ?)"
             )
             params.append(tag)
         if since is not None:
-            where.append("m.occurred_at >= ?")
+            clauses.append("m.occurred_at >= ?")
             params.append(to_db_timestamp(since))
         if until is not None:
-            where.append("m.occurred_at <= ?")
+            clauses.append("m.occurred_at <= ?")
             params.append(to_db_timestamp(until))
-        params.append(fetch_limit)
+        return clauses, params
 
+    def _lexical_candidates(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        match: str,
+        limit: int,
+        kinds: tuple[MemoryKind, ...] | None,
+        tags: tuple[str, ...],
+        include_inactive: bool,
+        include_expired: bool,
+        since: datetime | None,
+        until: datetime | None,
+        now: datetime,
+    ) -> list[_ScoredMemory]:
+        clauses, params = self._recall_filters(
+            tenant=tenant,
+            kinds=kinds,
+            tags=tags,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            since=since,
+            until=until,
+            now=now,
+        )
+        where = ["memory_fts MATCH ?", *clauses]
         rows = conn.execute(
             f"""
             SELECT m.*, bm25(memory_fts, 1.0, 0.5) AS bm25_rank
@@ -1024,12 +1294,231 @@ class Engram:
             ORDER BY bm25_rank ASC
             LIMIT ?
             """,  # noqa: S608 - where holds fixed fragments with bound parameters
-            params,
+            [match, *params, limit],
         ).fetchall()
 
-        memory_ids = [str(row["id"]) for row in rows]
-        evidence = self._evidence_map(conn, tenant, memory_ids)
-        return rows, evidence
+        candidates: list[_ScoredMemory] = []
+        for row in rows:
+            memory = self._memory_from_row(row)
+            score = relevance_score(
+                float(row["bm25_rank"]),
+                importance=memory.importance,
+                occurred_at=memory.occurred_at,
+                now=now,
+            )
+            candidates.append(_ScoredMemory(memory=memory, score=score, lexical_score=score))
+        candidates.sort(key=lambda candidate: candidate.score, reverse=True)
+        return candidates
+
+    def _semantic_candidates(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        query_vector: Sequence[float],
+        limit: int,
+        min_similarity: float,
+        kinds: tuple[MemoryKind, ...] | None,
+        tags: tuple[str, ...],
+        include_inactive: bool,
+        include_expired: bool,
+        since: datetime | None,
+        until: datetime | None,
+        now: datetime,
+    ) -> list[_ScoredMemory]:
+        if self._embedding_model is None or self._embedding_dimensions is None:
+            return []
+        clauses, params = self._recall_filters(
+            tenant=tenant,
+            kinds=kinds,
+            tags=tags,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            since=since,
+            until=until,
+            now=now,
+        )
+        where = [
+            "e.model = ?",
+            "e.dimensions = ?",
+            "e.content_sha256 = m.content_sha256",
+            *clauses,
+        ]
+        # Exact scan for now. The heap keeps memory bounded, and vectors carry
+        # their own model and dimension so a provider change cannot mix them.
+        query = f"""
+            SELECT e.memory_id AS memory_id, e.vector AS vector
+            FROM memory_embeddings AS e
+            JOIN memories AS m ON m.tenant_id = e.tenant_id AND m.id = e.memory_id
+            WHERE {" AND ".join(where)}
+            """  # noqa: S608 - where holds fixed fragments with bound parameters
+        nearest: list[tuple[float, str]] = []
+        for row in conn.execute(
+            query,
+            [self._embedding_model, self._embedding_dimensions, *params],
+        ):
+            score = max(
+                -1.0,
+                min(
+                    1.0,
+                    dot_from_blob(
+                        query_vector,
+                        row["vector"],
+                        self._embedding_dimensions,
+                    ),
+                ),
+            )
+            if score <= min_similarity:
+                continue
+            item = (score, str(row["memory_id"]))
+            if len(nearest) < limit:
+                heapq.heappush(nearest, item)
+            elif item > nearest[0]:
+                heapq.heapreplace(nearest, item)
+
+        selected = sorted(nearest, key=lambda item: (-item[0], item[1]))
+        memories = self._fetch_memory_rows(conn, tenant, [memory_id for _, memory_id in selected])
+        candidates: list[_ScoredMemory] = []
+        for score, memory_id in selected:
+            memory = memories.get(memory_id)
+            if memory is None:
+                continue
+            candidates.append(_ScoredMemory(memory=memory, score=score, semantic_score=score))
+        return candidates
+
+    @staticmethod
+    def _fuse(
+        lexical: list[_ScoredMemory],
+        semantic: list[_ScoredMemory],
+        limit: int,
+    ) -> list[_ScoredMemory]:
+        if not lexical and not semantic:
+            return []
+        scores = reciprocal_rank_fusion(
+            [
+                [candidate.memory.id for candidate in lexical],
+                [candidate.memory.id for candidate in semantic],
+            ]
+        )
+        by_id: dict[str, _ScoredMemory] = {candidate.memory.id: candidate for candidate in lexical}
+        for candidate in semantic:
+            existing = by_id.get(candidate.memory.id)
+            if existing is None:
+                by_id[candidate.memory.id] = candidate
+            else:
+                by_id[candidate.memory.id] = _ScoredMemory(
+                    memory=existing.memory,
+                    score=existing.score,
+                    lexical_score=existing.lexical_score,
+                    semantic_score=candidate.semantic_score,
+                )
+        fused = [
+            _ScoredMemory(
+                memory=candidate.memory,
+                score=scores[candidate.memory.id],
+                lexical_score=candidate.lexical_score,
+                semantic_score=candidate.semantic_score,
+            )
+            for candidate in by_id.values()
+        ]
+        fused.sort(key=lambda candidate: candidate.score, reverse=True)
+        return fused[:limit]
+
+    @staticmethod
+    def _matched_terms(memory: Memory, terms: Sequence[str]) -> tuple[str, ...]:
+        content_terms = set(extract_terms(memory.content, limit=10_000))
+        tag_terms = set(extract_terms(" ".join(memory.tags)))
+        return tuple(
+            term
+            for term in terms
+            if any(term_matches(term, candidate) for candidate in content_terms | tag_terms)
+        )
+
+    def _fetch_memory_rows(
+        self,
+        conn: sqlite3.Connection,
+        tenant: str,
+        memory_ids: Sequence[str],
+    ) -> dict[str, Memory]:
+        if not memory_ids:
+            return {}
+        rows = conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE tenant_id = ?
+              AND id IN (SELECT value FROM json_each(?))
+            """,
+            (tenant, canonical_json(list(memory_ids))),
+        ).fetchall()
+        return {str(row["id"]): self._memory_from_row(row) for row in rows}
+
+    def _store_embedding(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        memory_id: str,
+        content_hash: str,
+        vector: Sequence[float],
+        now: datetime,
+    ) -> None:
+        model = cast(str, self._embedding_model)
+        dimensions = cast(int, self._embedding_dimensions)
+        timestamp = to_db_timestamp(now)
+        conn.execute(
+            """
+            INSERT INTO memory_embeddings (
+                tenant_id, memory_id, model, dimensions, vector,
+                content_sha256, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (tenant_id, memory_id, model) DO UPDATE SET
+                dimensions = excluded.dimensions,
+                vector = excluded.vector,
+                content_sha256 = excluded.content_sha256,
+                updated_at = excluded.updated_at
+            """,
+            (
+                tenant,
+                memory_id,
+                model,
+                dimensions,
+                pack_vector(vector),
+                content_hash,
+                timestamp,
+                timestamp,
+            ),
+        )
+
+    def _embed_texts(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
+        if (
+            self._embedder is None
+            or self._embedding_model is None
+            or self._embedding_dimensions is None
+        ):
+            raise InvalidStateError("no embedding provider is configured")
+        model = self._embedding_model
+        dimensions = self._embedding_dimensions
+        try:
+            with self._embed_lock:
+                raw = list(self._embedder.embed(list(texts)))
+        except EmbeddingError:
+            raise
+        except Exception as exc:
+            raise EmbeddingError(f"embedding provider {model!r} failed: {exc}") from exc
+
+        if len(raw) != len(texts):
+            raise EmbeddingError(
+                f"embedding provider {model!r} returned {len(raw)} vectors for {len(texts)} inputs"
+            )
+        vectors: list[tuple[float, ...]] = []
+        for index, vector in enumerate(raw):
+            try:
+                vectors.append(normalize_vector(vector, dimensions))
+            except EmbeddingError as exc:
+                raise EmbeddingError(
+                    f"embedding provider {model!r} returned a bad vector at index {index}: {exc}"
+                ) from exc
+        return vectors
 
     def _evidence_map(
         self, conn: sqlite3.Connection, tenant: str, memory_ids: list[str]
@@ -1433,6 +1922,17 @@ class Engram:
         return value
 
     @staticmethod
+    def _embedder_config(value: EmbeddingProvider) -> tuple[str, int]:
+        try:
+            model = validate_model_id(value.model)
+            dimensions = validate_dimensions(value.dimensions)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise InvalidInputError(f"invalid embedding provider: {exc}") from exc
+        if not callable(getattr(value, "embed", None)):
+            raise InvalidInputError("embedding provider must define embed(texts)")
+        return model, dimensions
+
+    @staticmethod
     def _probability(value: float, name: str) -> float:
         if (
             not isinstance(value, (int, float))
@@ -1441,6 +1941,17 @@ class Engram:
             or not 0.0 <= float(value) <= 1.0
         ):
             raise InvalidInputError(f"{name} must be a number between 0 and 1")
+        return float(value)
+
+    @staticmethod
+    def _similarity(value: float) -> float:
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(float(value))
+            or not -1.0 <= float(value) <= 1.0
+        ):
+            raise InvalidInputError("min_similarity must be a number between -1 and 1")
         return float(value)
 
     @staticmethod
