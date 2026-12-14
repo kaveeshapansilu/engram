@@ -1,0 +1,413 @@
+"""Domain models and input validation shared by the engine and storage layer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+from uuid import uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MAX_CONTENT_CHARS = 100_000
+MAX_EVIDENCE_CHARS = 20_000
+MAX_TAGS = 32
+MAX_TAG_CHARS = 64
+MAX_METADATA_BYTES = 32_768
+
+TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+
+
+class MemoryKind(StrEnum):
+    """The four memory types Engram tracks. Retrieval treats them differently over time."""
+
+    EPISODIC = "episodic"
+    SEMANTIC = "semantic"
+    PROCEDURAL = "procedural"
+    WORKING = "working"
+
+
+class MemoryStatus(StrEnum):
+    ACTIVE = "active"
+    INVALIDATED = "invalidated"
+    SUPERSEDED = "superseded"
+
+
+class EvidenceKind(StrEnum):
+    CONVERSATION = "conversation"
+    DOCUMENT = "document"
+    TOOL = "tool"
+    WEB = "web"
+    OBSERVATION = "observation"
+    IMPORT = "import"
+    MANUAL = "manual"
+
+
+class LinkRelation(StrEnum):
+    DEPENDS_ON = "depends_on"
+    CONTRADICTS = "contradicts"
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def to_db_timestamp(value: datetime) -> str:
+    """Store one fixed, lexicographically sortable timestamp format."""
+    if value.tzinfo is None:
+        raise ValueError("timestamps must be timezone-aware")
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def from_db_timestamp(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def normalize_content(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("content must be a string")
+    normalized = unicodedata.normalize("NFC", value)
+    if "\x00" in normalized:
+        raise ValueError("content must not contain NUL bytes")
+    normalized = normalized.strip()
+    if not normalized:
+        raise ValueError("content must not be empty")
+    if len(normalized) > MAX_CONTENT_CHARS:
+        raise ValueError(f"content exceeds {MAX_CONTENT_CHARS} characters")
+    return normalized
+
+
+def normalize_quote(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("evidence quote must be a string")
+    normalized = unicodedata.normalize("NFC", value)
+    if "\x00" in normalized:
+        raise ValueError("evidence quote must not contain NUL bytes")
+    normalized = normalized.strip()
+    if not normalized:
+        raise ValueError("evidence quote must not be empty")
+    if len(normalized) > MAX_EVIDENCE_CHARS:
+        raise ValueError(f"evidence quote exceeds {MAX_EVIDENCE_CHARS} characters")
+    return normalized
+
+
+def normalize_tags(tags: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(tags, str):
+        raise ValueError("tags must be an iterable of strings, not a string")
+    normalized: set[str] = set()
+    for raw in tags:
+        if not isinstance(raw, str):
+            raise ValueError("tags must be strings")
+        tag = raw.strip().lower()
+        if not tag:
+            raise ValueError("tags must not be empty")
+        if not TAG_RE.fullmatch(tag):
+            raise ValueError(
+                f"invalid tag {raw!r}; use lowercase letters, digits, '.', '_', ':' or '-'"
+            )
+        normalized.add(tag)
+    if len(normalized) > MAX_TAGS:
+        raise ValueError(f"at most {MAX_TAGS} tags are allowed")
+    return tuple(sorted(normalized))
+
+
+def validate_tenant_id(value: str) -> str:
+    if not isinstance(value, str) or not TENANT_RE.fullmatch(value):
+        raise ValueError(
+            "tenant_id must be 1-64 chars, start alphanumeric, and use only "
+            "letters, digits, '.', '_', ':' or '-'"
+        )
+    return value
+
+
+def validate_actor(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("actor must be a string")
+    actor = value.strip()
+    if not actor or len(actor) > 128 or "\x00" in actor:
+        raise ValueError("actor must be 1-128 characters")
+    return actor
+
+
+def validate_reason(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("reason must be a string")
+    reason = value.strip()
+    if not reason or len(reason) > 500 or "\x00" in reason:
+        raise ValueError("reason must be 1-500 characters")
+    return reason
+
+
+def validate_idempotency_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("idempotency_key must be a string")
+    key = value.strip()
+    if not key or len(key) > 256 or "\x00" in key:
+        raise ValueError("idempotency_key must be 1-256 characters")
+    return key
+
+
+def validate_source_id(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("source id must be a string")
+    source_id = value.strip()
+    if not source_id or len(source_id) > 512 or "\x00" in source_id:
+        raise ValueError("source id must be 1-512 characters")
+    return source_id
+
+
+def validate_memory_id(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("memory id must be a string")
+    memory_id = value.strip()
+    if not memory_id or len(memory_id) > 128 or "\x00" in memory_id:
+        raise ValueError("memory id must be 1-128 characters")
+    return memory_id
+
+
+def normalize_metadata(value: dict[str, Any]) -> dict[str, Any]:
+    try:
+        encoded = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"metadata must be JSON-serializable: {exc}") from exc
+    if len(encoded.encode("utf-8")) > MAX_METADATA_BYTES:
+        raise ValueError(f"metadata exceeds {MAX_METADATA_BYTES} bytes")
+    return dict(value)
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def content_sha256(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid4().hex}"
+
+
+class Source(BaseModel):
+    """The piece of input that supports a memory.
+
+    Engram stores provenance separately from the memory itself. That way a memory
+    can be audited without trusting whatever summary the extraction layer produced.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: EvidenceKind
+    id: str = Field(min_length=1, max_length=512)
+    quote: str = Field(min_length=1, max_length=MAX_EVIDENCE_CHARS)
+    observed_at: AwareDatetime = Field(default_factory=utc_now)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        return validate_source_id(value)
+
+    @field_validator("quote")
+    @classmethod
+    def _validate_quote(cls, value: str) -> str:
+        return normalize_quote(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return normalize_metadata(value)
+
+    @classmethod
+    def manual(cls, text: str, *, source_id: str | None = None) -> Source:
+        return cls(
+            kind=EvidenceKind.MANUAL,
+            id=source_id or f"manual:{uuid4().hex}",
+            quote=text,
+        )
+
+
+class Evidence(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    id: str
+    memory_id: str
+    kind: EvidenceKind
+    source_id: str
+    quote: str
+    observed_at: AwareDatetime
+    metadata: dict[str, Any]
+    created_at: AwareDatetime
+
+
+class Memory(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    id: str
+    kind: MemoryKind
+    content: str
+    status: MemoryStatus
+    tags: tuple[str, ...]
+    metadata: dict[str, Any]
+    importance: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    version: int = Field(ge=1)
+    occurred_at: AwareDatetime
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    expires_at: AwareDatetime | None = None
+    invalidated_at: AwareDatetime | None = None
+    invalidation_reason: str | None = None
+    last_accessed_at: AwareDatetime | None = None
+    access_count: int = Field(ge=0)
+    idempotency_key: str | None = None
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _validate_tenant(cls, value: str) -> str:
+        return validate_tenant_id(value)
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        return normalize_content(value)
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return normalize_tags(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return normalize_metadata(value)
+
+
+class MemoryPatch(BaseModel):
+    """Fields to change on a revision. Omitted fields are left alone.
+
+    ``model_fields_set`` distinguishes an omitted ``expires_at`` from an explicit
+    ``None``, which clears the expiry.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content: str | None = None
+    kind: MemoryKind | None = None
+    tags: tuple[str, ...] | None = None
+    metadata: dict[str, Any] | None = None
+    importance: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    expires_at: AwareDatetime | None = None
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str | None) -> str | None:
+        return None if value is None else normalize_content(value)
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        return None if value is None else normalize_tags(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return None if value is None else normalize_metadata(value)
+
+    @model_validator(mode="after")
+    def _require_a_change(self) -> MemoryPatch:
+        if not self.model_fields_set:
+            raise ValueError("patch must contain at least one field")
+        for name in self.model_fields_set - {"expires_at"}:
+            if getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be None")
+        return self
+
+
+class MemoryVersion(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    memory_id: str
+    version: int = Field(ge=1)
+    kind: MemoryKind
+    content: str
+    tags: tuple[str, ...]
+    metadata: dict[str, Any]
+    status: MemoryStatus
+    importance: float
+    confidence: float
+    occurred_at: AwareDatetime
+    expires_at: AwareDatetime | None
+    actor: str
+    reason: str
+    created_at: AwareDatetime
+
+
+class MemoryLink(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    from_id: str
+    to_id: str
+    relation: LinkRelation
+    created_by: str
+    created_at: AwareDatetime
+
+
+class Contradiction(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    left: Memory
+    right: Memory
+    created_at: AwareDatetime
+
+
+class Resolution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    winner: Memory
+    loser: Memory
+    invalidated_ids: tuple[str, ...]
+
+
+class RecallResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    memory: Memory
+    score: float
+    matched_terms: tuple[str, ...]
+    evidence: tuple[Evidence, ...]
+
+
+class AuditEvent(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str
+    tenant_id: str
+    action: str
+    memory_id: str | None
+    actor: str
+    detail: dict[str, Any]
+    created_at: AwareDatetime
+
+
+class MemoryStats(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    total: int
+    active: int
+    invalidated: int
+    superseded: int
+    by_kind: dict[str, int]
+    evidence: int
+    dependencies: int
+    unresolved_contradictions: int
