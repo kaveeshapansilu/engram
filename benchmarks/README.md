@@ -33,3 +33,64 @@ Do not commit generated results. Report the command, machine and output in the
 pull request. Compare against another framework only if both were run on the same
 machine, with the same corpus, the same query set and the same result limit.
 Vendor benchmark numbers are not a substitute for that.
+
+## Retrieval quality evaluation
+
+`retrieval_eval.py` is a small, labeled evaluation of retrieval behaviour. It is
+not a leaderboard entry. It exists so that ranking changes have to answer to
+something other than a demo.
+
+```bash
+uv run python benchmarks/retrieval_eval.py --providers lexical,hashing
+uv run python benchmarks/retrieval_eval.py --providers lexical,hashing,semantic \
+    --model sentence-transformers/all-MiniLM-L6-v2 --allow-download
+```
+
+The dataset is 17 memories across two tenants and 13 hand-written queries. Labels
+were written before any model was run, and no threshold was tuned against them.
+Categories cover exact matches, paraphrases, synonyms, morphology, typos,
+similar-but-wrong entities, contradictions, outdated facts, inactive and expired
+memories, cross-tenant leakage and a no-answer query.
+
+Metrics:
+
+- `hit@k`, `recall@k`, `precision@k`, `MRR` and `nDCG@k` over queries with at
+  least one relevant memory
+- `forbidden_violations`: a memory the labels say must not appear
+- `no_answer_false_positives`: results returned for a query with no relevant memory
+- per-category breakdown, p50/p95/p99 latency, degraded-query count
+- insert throughput and on-disk storage for each provider
+
+`--providers semantic` needs the optional extra and is the only mode that touches
+the network, and only when `--allow-download` is passed. Lexical and hashing runs
+are offline and reproducible.
+
+The set is deliberately small. It will overfit if every ranking change is tuned
+against it, so treat a single-point gain with suspicion. It is a regression net
+for obvious failures: cross-tenant leakage, inactive memories resurfacing, exact
+identifiers losing to prefix neighbours, and provider outages taking recall down.
+
+### Known limits
+
+- `outdated` is expected to fail. Without a supersession rule, an old and a new
+  fact are both legitimate matches. The label records the failure instead of
+  hiding it.
+- The `no_answer` query returns candidates under hashing and semantic retrieval
+  because `min_similarity` defaults to 0.0. Retrieval scores are not calibrated
+  confidence values. Callers that need to reject weak matches should set a
+  threshold and measure it.
+- One embedding model is not a survey. Real memory benchmarks (LoCoMo,
+  LongMemEval) remain unrun.
+
+## Where the latency goes
+
+At 5,000 memories with 512-dimension vectors, profiling puts almost all hybrid
+recall time in the exact vector scan: `math.sumprod` over float32 rows. The
+lexical side is a few milliseconds. That split is the reason the scan has not
+been replaced by an index yet, and the reason a 512-dimension provider at 5k
+memories is a local-library workload, not a server workload.
+
+The `stale_vectors` diagnostic runs a second count over the embedding table. It
+is useful, it roughly doubles the scan work, and it is therefore only computed
+by `recall_with_diagnostics()`. `recall()` passes `_collect_stale=False` and
+reports `None` rather than paying for a diagnostic the caller did not ask for.
