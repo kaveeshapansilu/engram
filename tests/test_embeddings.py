@@ -658,3 +658,35 @@ def test_sentence_transformer_provider_validates_inputs(
     provider = SentenceTransformerEmbeddingProvider("fake/mini")
     with pytest.raises(EmbeddingError, match="must be text"):
         provider.embed([None])  # type: ignore[list-item]
+
+
+def test_recall_reports_stale_vectors_without_trusting_them(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    with Engram(path, embedder=HashingEmbeddingProvider(dimensions=32)) as instance:
+        memory = instance.remember(
+            "tenant-a",
+            "Alice deploys billing",
+            source=Source(kind="conversation", id="s1", quote="billing"),
+        )
+        # Simulate a write path that changed content but died before the vector
+        # update committed. The vector still exists; its hash no longer matches.
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute(
+                "UPDATE memories SET content = ?, content_sha256 = ? WHERE id = ?",
+                (
+                    "Alice deploys billing from the moon",
+                    content_sha256("Alice deploys billing from the moon"),
+                    memory.id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = instance.recall_with_diagnostics("tenant-a", "billing")
+        assert response.diagnostics.stale_vectors == 1
+        assert response.diagnostics.semantic_candidates == 0
+        assert response.diagnostics.invalid_vectors == 0
+        assert [result.memory.id for result in response.results] == [memory.id]
+        assert response.results[0].semantic_score is None
