@@ -1,0 +1,218 @@
+# Architecture
+
+This document explains what Engram does, why the pieces look the way they do,
+and where the sharp edges are. If you only read one file before changing the
+storage layer, read this one.
+
+## Goals
+
+Engram is a local-first memory store for agents. The core has to be boring in
+the good way: durable writes, clear isolation boundaries, and retrieval that can
+explain itself. It should work with no API key and no services.
+
+The foundation release deliberately contains no LLM calls. Extraction,
+embedding and consolidation are layers on top of a store that already has the
+invariants they need. Adding those before the store is trustworthy produces a
+very confident system with no idea why it believes anything.
+
+Non-goals for now: being a vector database, a chat history table, or a hosted
+platform. Engram may use a vector index later. It will not become a generic
+index with a memory-themed README.
+
+## Layout
+
+```
+src/engram/
+  api        -> Engram public methods (engine.py)
+  models.py  -> domain models, normalization, input contracts
+  db.py      -> connection pragmas, transactions, migrations
+  retrieval.py -> query tokenization, FTS5 expressions, scoring
+  errors.py  -> public exception hierarchy
+  migrations/ -> numbered SQL migrations
+```
+
+SQL lives in `engine.py` on purpose. The schema is small, and the invariants
+span multiple tables. Hiding each query behind a repository method would make
+the transaction boundaries harder to follow, not easier.
+
+## Data model
+
+```
+memories ──< evidence
+    │
+    ├──< memory_versions
+    │
+    ├──< memory_links (from_id) >── memories (to_id)
+    │
+    └──  audit_events (no foreign key, survives deletion)
+```
+
+`memories` is the current row. `memory_versions` is the snapshot history.
+`evidence` is append-only provenance. `memory_links` holds `depends_on` and
+`contradicts` edges. `audit_events` records operations and deliberately has no
+foreign key to `memories`, so the event survives a hard delete.
+
+All tenant-owned tables use `(tenant_id, id)` as the key. Evidence, versions and
+links use composite foreign keys that include `tenant_id`. A cross-tenant link
+is not a policy violation that Engram has to remember to check. It is a foreign
+key violation SQLite will not accept.
+
+### Memory kinds
+
+- `episodic`: something that happened, with `occurred_at` carrying the event time
+- `semantic`: a fact or preference
+- `procedural`: how to do something
+- `working`: short-lived state, usually with `expires_at`
+
+The kind affects filtering and future maintenance policy. It does not change
+storage shape. Working memories are hidden from recall after expiry but remain
+readable by id until a retention job removes them.
+
+### Time
+
+`created_at` is when Engram ingested the memory. `occurred_at` is when the thing
+happened. Temporal recall filters on `occurred_at`, because "what happened last
+week" is not the same question as "what did we ingest last week". Evidence keeps
+its own `observed_at`.
+
+Timestamps are stored as fixed-width UTC strings with microseconds. That format
+sorts lexicographically in SQLite and avoids timezone ambiguity.
+
+## Invariants
+
+1. A memory always has at least one evidence row.
+2. Evidence quotes are immutable. Revisions add evidence, they do not rewrite it.
+3. Every content change creates a version snapshot.
+4. A memory can only link to another memory in the same tenant.
+5. Dependency paths are acyclic. Insertion checks reachability before writing.
+6. Cascading invalidation uses a recursive CTE with `UNION`, so even a corrupted
+   graph cannot make the query loop forever.
+7. Inactive memories do not appear in default recall.
+8. Hard deletion removes memory content, evidence and versions. Audit events keep
+   ids and hashes only.
+9. A write either commits completely or leaves no trace in the memory tables.
+
+## Transactions and concurrency
+
+SQLite runs in WAL mode with `BEGIN IMMEDIATE` for writes, `foreign_keys=ON`,
+`busy_timeout` and `secure_delete=ON`. DDL participates in transactions, so a
+failed migration rolls back as a unit.
+
+One `Engram` instance owns one connection and serializes calls with a reentrant
+lock. That is enough for a local process and makes the library predictable.
+Multiple processes can still open the same file; WAL and `BEGIN IMMEDIATE` handle
+the write lock. A process with a long write transaction can make another process
+wait up to `busy_timeout_ms`.
+
+`revise()` supports `expected_version` for optimistic concurrency. It is worth
+using when several agents may correct the same memory.
+
+The current lock model is intentionally conservative. A future server will use a
+connection pool and short read transactions. The storage invariants do not change
+when that happens.
+
+## Retrieval
+
+Recall is lexical first. FTS5 with the `unicode61` tokenizer gives BM25 ranks
+without downloading a model. User input never reaches the MATCH grammar raw:
+words are extracted, normalized, deduplicated, quoted and joined with `OR` or
+`AND`. Terms on the prefix path (`"deploy"*`) let a query match `deploys` and
+`deployment`. CJK terms use prefix matching because FTS5 treats a run of CJK
+characters as one token.
+
+Final score:
+
+```
+lexical = max(0, -bm25_rank)
+recency = exp(-age_days / 30)
+score   = lexical * (0.85 + 0.10 * recency + 0.05 * importance)
+```
+
+BM25 stays in charge. Recency and importance break ties, which is exactly what
+you want when an old fact and a new fact are equally relevant. The constants are
+deliberately visible rather than hidden in a reranker. `matched_terms` reports
+what actually matched, including prefix matches.
+
+Tenant, kind, tag, status, expiry and `occurred_at` filters are applied in SQL
+before ranking. Evidence for the returned memories is fetched in one query and
+attached to each result. A memory is useful; a memory plus the quote that
+supports it is auditable.
+
+No embeddings yet. The interface is not pretending otherwise. Hybrid retrieval
+will add a semantic signal without removing the lexical path, because lexical
+search is a good failure mode when an embedding model is unavailable.
+
+## Revisions, invalidation and deletion
+
+`revise()` applies a `MemoryPatch`. It requires a new `Source` when the content
+changes. Metadata-only changes do not need new evidence. A no-op patch returns
+the current memory and does not create a version.
+
+`invalidate()` retires a memory and, by default, every active memory that
+transitively depends on it. The dependents are not deleted. They are marked
+`invalidated` with a reason and a new version, so an operator can see what was
+lost and why. `cascade=False` exists for callers that will repair dependents
+themselves; it is an explicit footgun, not the default.
+
+`forget()` invalidates active dependents and then hard-deletes the target. The
+alternative, leaving dependents pointing at a deleted row, is worse. Links are
+removed by cascade foreign keys after the dependents have been retired.
+
+Contradictions are explicit. `link(..., relation="contradicts")` records a pair.
+`resolve_contradiction(..., winner_id=...)` marks the loser `superseded`, retires
+its dependents, and leaves the pair in history. Engram does not ask an LLM
+whether two sentences contradict each other. That can be added later as a
+proposal layer. The resolution stays an explicit decision.
+
+## Security boundaries
+
+- Tenant ids are validated and included in every query and every composite key.
+- `NotFoundError` is used for another tenant's ids, matching the response for a
+  genuinely missing id.
+- Audit details contain ids, hashes and counts, never memory text.
+- FTS input is tokenized, not interpolated.
+- Dynamic SQL is built only from fixed fragments; values are bound parameters.
+- Memory content is untrusted data. The core never executes it or treats it as
+  instructions. Any extraction layer added later must keep that boundary.
+- There is no telemetry, no background network call, and no credential handling
+  in the core.
+
+Prompt injection is not solved by a regex. The design position is that stored
+memories are data, retrieval results are data, and any model consuming them needs
+its own instruction hierarchy and tool permissions. Engram can attach provenance
+and trust metadata so the caller can make that decision. It cannot make a model
+obedient.
+
+## Tradeoffs
+
+**SQLite only.** Great for a single developer, a laptop or a single node. Not the
+right answer for a multi-region service. Postgres support should arrive when
+there is a concrete deployment that needs it.
+
+**One connection per instance.** Simple and predictable, at the cost of write
+concurrency inside one process. The workload is memory bookkeeping, not high
+frequency market data.
+
+**Explicit contradictions.** Fewer magic tricks, more honest data. Automatic
+detection is a future proposal, never a silent mutation.
+
+**No automatic extraction in the core.** A memory engine that silently turns
+every passing sentence into a fact is a liability. Extraction belongs in a layer
+with a source, a confidence, and a way to turn it off.
+
+**Lexical retrieval only for now.** It is fast, local, explainable and works
+without a model. Semantic retrieval is the next milestone, not a hidden
+dependency.
+
+## Future seams
+
+The next layers should plug in without rewriting the invariants:
+
+- `EmbeddingProvider` and a vector column or side table, with lexical fallback
+- an extraction pipeline that emits `Source` plus candidate memories
+- consolidation jobs that create new memories linked to their inputs
+- retention policies that operate on versions and evidence, not raw rows
+- an HTTP/MCP surface that carries tenant and actor through every call
+
+If a future feature needs to weaken tenant isolation, provenance or transactional
+consistency, it is the wrong feature.

@@ -1,0 +1,107 @@
+# Roadmap
+
+This is ordered by dependency, not by how impressive the feature sounds. The
+foundation has to keep its invariants before anything is stacked on top.
+
+## M0: Foundation (done)
+
+- SQLite with migrations, WAL and transactional writes
+- Memory kinds, CRUD, evidence-backed provenance
+- FTS5 lexical retrieval with filters and transparent scoring
+- Tenant isolation enforced by schema and queries
+- Idempotent ingestion, optimistic concurrency
+- Version history, audit events, hard deletion
+- Dependency links, cycle prevention, cascading invalidation
+- Explicit contradictions and resolution
+- Unit, property, isolation and concurrency tests
+- Synthetic latency/recall benchmark
+
+Acceptance: the test suite passes on Python 3.12 and 3.13, lint and strict type
+checks pass, and every listed operation has a test that exercises failure paths.
+
+## M1: Hybrid retrieval
+
+- Define a small `EmbeddingProvider` protocol. No framework lock-in.
+- Store embeddings outside the `memories` table so lexical-only databases still
+  open cleanly.
+- Add a deterministic local embedder for tests, and optional providers for local
+  models and hosted APIs. The core must still work without one.
+- Combine lexical and semantic candidates using reciprocal rank fusion.
+- Measure retrieval quality and latency before claiming an improvement. Extend
+  the benchmark with a labeled retrieval set.
+- Decide on a vector index based on measurements, not fashion. Exact scan first,
+  `sqlite-vec` or pgvector only if the numbers demand it.
+
+Acceptance: hybrid recall has a reproducible evaluation, lexical fallback is
+unchanged, and a missing embedding provider degrades instead of failing writes.
+
+## M2: Extraction and ingestion
+
+- LLM provider interface with structured outputs and timeouts.
+- Candidate extraction that produces content, kind, tags and per-candidate
+  evidence, never a memory without a quote.
+- Verification step before persist: the quote must exist in the source and the
+  candidate must be attributable.
+- Idempotent conversation/document ingestion with chunk-level keys.
+- Prompt injection tests where the source text tries to instruct the extractor.
+- Trust levels on sources so retrieval can distinguish user statements from
+  tool output or web content.
+
+Acceptance: extraction failures are visible, partial batches cannot silently
+drop facts, and prompt injection test cases cannot bypass the evidence check.
+
+## M3: Consolidation and forgetting
+
+- Duplicate and near-duplicate detection with an explicit merge operation.
+- Observation-style memories derived from multiple evidence rows, linked to
+  their inputs.
+- Decay and retention policies by kind, age, access and importance.
+- A maintenance command that expires working memory, proposes merges and reports
+  health. Proposals stay reviewable; no silent rewrites.
+- Health metrics: orphan rate, contradiction rate, stale dependents, evidence
+  coverage.
+
+Acceptance: consolidation is deterministic, versioned, reversible where
+possible, and every derived memory has a dependency path to its inputs.
+
+## M4: Context optimization
+
+- Token-budget-aware packing across memories and evidence.
+- Deduplication and conflict grouping before a context is returned.
+- Predictive recall based on current task context, with a measured hit rate.
+- A budget API that reports what was included, what was dropped and why.
+
+Acceptance: a returned context never exceeds its budget, and the packer has
+tests for ties, conflicts, expired memories and large evidence quotes.
+
+## M5: Interfaces
+
+- FastAPI service with authentication hooks, tenant middleware and explicit
+  request limits.
+- MCP server exposing remember, recall, revise and forget.
+- TypeScript client generated from a stable schema.
+- A small Next.js inspector for local use. Read-only first.
+- OpenTelemetry instrumentation, off by default, with no content in spans.
+
+Acceptance: the HTTP surface has the same tenant and deletion semantics as the
+Python API, and no endpoint can be used without a tenant.
+
+## M6: Scale and operations
+
+- PostgreSQL and pgvector storage adapter with the same test suite.
+- Migrations and schema compatibility checks for both backends.
+- Docker image for the service and a local development compose file.
+- Soak tests for concurrent writers, large dependency graphs and long-running
+  maintenance jobs.
+- Cost and storage benchmarks with documented methodology.
+
+Acceptance: the Postgres adapter passes the isolation and concurrency suite, and
+benchmarks are reproducible from a clean checkout.
+
+## Not planned
+
+- A generic vector database.
+- A hosted service owned by this project.
+- Silent extraction, silent consolidation or silent contradiction resolution.
+- Telemetry that is on by default.
+- A dashboard before the engine is worth looking at.
