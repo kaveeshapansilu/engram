@@ -51,6 +51,7 @@ from engram.extraction import (
     validate_candidates,
 )
 from engram.maintenance import (
+    MAX_SUMMARY_CHARS,
     MaintenanceAction,
     MaintenanceApplication,
     MaintenanceItem,
@@ -1788,6 +1789,20 @@ class Engram:
                     (tenant,),
                 ).fetchall()
             }
+            summarized_ids = {
+                str(row["to_id"])
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT l.to_id
+                    FROM memory_links AS l
+                    JOIN memories AS s
+                      ON s.tenant_id = l.tenant_id AND s.id = l.from_id
+                    WHERE l.tenant_id = ? AND l.relation = 'depends_on'
+                      AND json_extract(s.metadata, '$.derived') = 'summary'
+                    """,
+                    (tenant,),
+                ).fetchall()
+            }
 
         items: list[MaintenanceItem] = []
         protected = 0
@@ -1887,6 +1902,39 @@ class Engram:
                             "evidence_counts": {
                                 memory.id: evidence_counts.get(memory.id, 0) for memory in group
                             },
+                        },
+                    )
+                )
+                if len(items) >= selected.max_actions:
+                    break
+        if selected.allow_summaries:
+            tag_groups: dict[str, list[Memory]] = {}
+            for memory in memories:
+                if (
+                    memory.status is MemoryStatus.ACTIVE
+                    and memory.kind is MemoryKind.SEMANTIC
+                    and memory.metadata.get("derived") != "summary"
+                    and memory.id not in summarized_ids
+                ):
+                    for tag in memory.tags:
+                        tag_groups.setdefault(tag, []).append(memory)
+            used: set[str] = set()
+            for tag in sorted(tag_groups):
+                group = sorted(tag_groups[tag], key=lambda memory: (memory.created_at, memory.id))
+                if len(group) < selected.summary_min_memories:
+                    continue
+                if any(memory.id in used for memory in group):
+                    continue
+                used.update(memory.id for memory in group)
+                items.append(
+                    MaintenanceItem(
+                        action=MaintenanceAction.SUMMARIZE,
+                        memory_ids=tuple(memory.id for memory in group),
+                        reason=f"tag {tag!r} has enough memories to summarize",
+                        detail={
+                            "tag": tag,
+                            "verified": False,
+                            "source_memory_ids": [memory.id for memory in group],
                         },
                     )
                 )
@@ -2387,6 +2435,7 @@ class Engram:
     ) -> MaintenanceApplication:
         invalidated: list[str] = []
         merged: list[str] = []
+        created_id: str | None = None
         if proposal.action in {MaintenanceAction.EXPIRE, MaintenanceAction.ARCHIVE}:
             reason = "expired" if proposal.action is MaintenanceAction.EXPIRE else "archived"
             for memory_id in proposal.memory_ids:
@@ -2455,12 +2504,21 @@ class Engram:
                         now=now,
                     )
                 )
+        elif proposal.action is MaintenanceAction.SUMMARIZE:
+            created_id = self._summarize_memories_in_conn(
+                conn,
+                tenant=tenant,
+                memory_ids=proposal.memory_ids,
+                actor=actor,
+                now=now,
+            )
         else:
             raise InvalidStateError(f"unsupported maintenance action {proposal.action.value!r}")
         return MaintenanceApplication(
             proposal=proposal,
             invalidated_ids=tuple(invalidated),
             merged_ids=tuple(merged),
+            created_id=created_id,
         )
 
     def _merge_memory_in_conn(
@@ -2589,6 +2647,146 @@ class Engram:
             actor=actor,
             now=now,
         )
+
+    def _summarize_memories_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        memory_ids: tuple[str, ...],
+        actor: str,
+        now: datetime,
+    ) -> str | None:
+        """Create an extractive summary that keeps the original quotes.
+
+        The summary content is a bounded join of existing evidence quotes, not a
+        paraphrase. Every quote remains attached as evidence, and the result is
+        linked to its inputs and marked unverified.
+        """
+        placeholders = ",".join("?" for _ in memory_ids)
+        rows = conn.execute(
+            f"""
+            SELECT memory_id, kind, source_id, quote, quote_sha256, observed_at,
+                   metadata, trust
+            FROM evidence
+            WHERE tenant_id = ? AND memory_id IN ({placeholders})
+            ORDER BY source_id ASC, quote_sha256 ASC
+            """,  # noqa: S608 - placeholders are generated, ids are bound
+            (tenant, *memory_ids),
+        ).fetchall()
+        sources: list[Source] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            identity = (str(row["source_id"]), str(row["quote_sha256"]))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            sources.append(
+                Source(
+                    kind=EvidenceKind(str(row["kind"])),
+                    id=str(row["source_id"]),
+                    quote=str(row["quote"]),
+                    observed_at=from_db_timestamp(str(row["observed_at"])),
+                    metadata=cast(dict[str, Any], json.loads(str(row["metadata"]))),
+                    trust=cast(TrustLevel, str(row["trust"])),
+                )
+            )
+        if not sources:
+            return None
+        content = ""
+        for source in sources:
+            piece = source.quote if not content else f" {source.quote}"
+            if len(content) + len(piece) > MAX_SUMMARY_CHARS:
+                continue
+            content += piece
+        if not content:
+            content = sources[0].quote[:MAX_SUMMARY_CHARS]
+        if not content:
+            return None
+        inputs = conn.execute(
+            f"SELECT * FROM memories WHERE tenant_id = ? AND id IN ({placeholders})",  # noqa: S608
+            (tenant, *memory_ids),
+        ).fetchall()
+        memories = [self._memory_from_row(row) for row in inputs]
+        if not memories:
+            return None
+        tags = normalize_tags(tag for memory in memories for tag in memory.tags)
+        summary_key = "summary:" + content_sha256(
+            canonical_json(
+                {
+                    "tenant_id": tenant,
+                    "source_memory_ids": sorted(memory_ids),
+                    "content": content,
+                }
+            )
+        )
+        existing = conn.execute(
+            "SELECT id FROM memories WHERE tenant_id = ? AND idempotency_key = ?",
+            (tenant, summary_key),
+        ).fetchone()
+        if existing is not None:
+            return str(existing["id"])
+        occurred_at = min(memory.occurred_at for memory in memories)
+        summary = self._build_memory(
+            tenant=tenant,
+            text=content,
+            source=sources[0],
+            kind=MemoryKind.SEMANTIC,
+            tags=tags,
+            metadata={
+                "derived": "summary",
+                "verified": False,
+                "source_memory_ids": list(memory_ids),
+            },
+            importance=max(memory.importance for memory in memories),
+            confidence=0.0,
+            occurred_at=occurred_at,
+            valid_from=occurred_at,
+            valid_to=None,
+            expires_at=None,
+            idempotency_key=summary_key,
+            now=now,
+        )
+        self._insert_memory_row(
+            conn,
+            memory=summary,
+            source=sources[0],
+            actor=actor,
+            now=now,
+            digest=content_sha256(content),
+            vector=None,
+        )
+        for source in sources[1:]:
+            self._insert_evidence_row(
+                conn,
+                tenant=tenant,
+                memory_id=summary.id,
+                source=source,
+                now=now,
+            )
+        for memory_id in memory_ids:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO memory_links
+                    (tenant_id, from_id, to_id, relation, created_by, created_at)
+                VALUES (?, ?, ?, 'depends_on', ?, ?)
+                """,
+                (tenant, summary.id, memory_id, actor, to_db_timestamp(now)),
+            )
+        self._audit(
+            conn,
+            tenant=tenant,
+            action="maintenance.summarized",
+            memory_id=summary.id,
+            actor=actor,
+            detail={
+                "source_memory_ids": list(memory_ids),
+                "evidence_count": len(sources),
+                "verified": False,
+            },
+            created_at=now,
+        )
+        return summary.id
 
     def _insert_maintenance_row(
         self, conn: sqlite3.Connection, proposal: MaintenanceProposal

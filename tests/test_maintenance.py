@@ -281,6 +281,54 @@ def test_merge_repoints_dependents_to_the_survivor(
     assert survivor.id in {memory.id for memory in explanation.depends_on}
 
 
+def test_summary_keeps_quotes_and_is_marked_unverified(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    for index in range(3):
+        engram.remember(
+            "tenant-a",
+            f"Deploy step {index}",
+            source=source(f"deploy quote {index}", source_id=f"runbook-{index}"),
+            tags=("deploy",),
+        )
+
+    report = engram.generate_maintenance_proposals(
+        "tenant-a", policy=RetentionPolicy(allow_summaries=True)
+    )
+    proposal = report.proposals[0]
+    application = engram.apply_maintenance_proposal("tenant-a", proposal.id)
+
+    assert application.created_id is not None
+    summary = engram.get("tenant-a", application.created_id)
+    assert summary.metadata["derived"] == "summary"
+    assert summary.metadata["verified"] is False
+    assert summary.confidence == 0.0
+    assert {row.quote for row in engram.evidence("tenant-a", summary.id)} == {
+        "deploy quote 0",
+        "deploy quote 1",
+        "deploy quote 2",
+    }
+    explanation = engram.explain("tenant-a", summary.id)
+    assert {memory.id for memory in explanation.depends_on} == set(proposal.memory_ids)
+
+
+def test_summaries_are_not_summarized_again(engram: Engram, source: Callable[..., Source]) -> None:
+    for index in range(3):
+        engram.remember(
+            "tenant-a",
+            f"Deploy step {index}",
+            source=source(f"deploy quote {index}", source_id=f"runbook-{index}"),
+            tags=("deploy",),
+        )
+    policy = RetentionPolicy(allow_summaries=True)
+    report = engram.generate_maintenance_proposals("tenant-a", policy=policy)
+    engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    again = engram.generate_maintenance_proposals("tenant-a", policy=policy)
+
+    assert again.generated == 0
+
+
 def test_maintenance_respects_tenant_isolation(
     engram: Engram, source: Callable[..., Source]
 ) -> None:

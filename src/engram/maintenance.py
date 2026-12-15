@@ -22,6 +22,8 @@ from engram.models import (
     normalize_tags,
 )
 
+MAX_SUMMARY_CHARS = 2000
+
 
 class MaintenanceAction(StrEnum):
     EXPIRE = "expire"
@@ -58,6 +60,7 @@ class RetentionPolicy(BaseModel):
     allow_hard_delete: bool = False
     allow_merges: bool = False
     allow_summaries: bool = False
+    summary_min_memories: int = Field(default=3, ge=2, le=50)
     max_actions: int = Field(default=50, ge=1, le=1000)
 
     @field_validator("protect_tags")
