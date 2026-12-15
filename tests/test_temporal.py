@@ -283,6 +283,23 @@ def test_temporal_migration_backfills_legacy_rows(
         assert memory.valid_to is None
 
 
+def test_validity_window_is_start_inclusive_and_end_exclusive(engram: Engram) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The office is in Shoreditch",
+        source=Source(kind="document", id="handbook", quote="Office: Shoreditch"),
+        occurred_at=_at(2024),
+        valid_from=_at(2024),
+        valid_to=_at(2026),
+    )
+
+    at_start = engram.recall("tenant-a", "office", as_of=_at(2024), track_access=False)
+    at_end = engram.recall("tenant-a", "office", as_of=_at(2026), track_access=False)
+
+    assert [result.memory.id for result in at_start] == [memory.id]
+    assert at_end == []
+
+
 def test_out_of_order_ingestion_keeps_occurrence_time(
     engram: Engram,
     source: Callable[..., Source],
