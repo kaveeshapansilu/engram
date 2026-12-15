@@ -416,6 +416,41 @@ def test_maintenance_is_bounded_by_the_policy(
     assert preview.generated == 2
 
 
+def test_concurrent_maintenance_generation_keeps_one_proposal(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from engram import Engram as Instance
+
+    path = tmp_path / "memory.db"
+    first = Instance(path)
+    second = Instance(path)
+    barrier = Barrier(2)
+    try:
+        seed = first.remember(
+            "tenant-a",
+            "Expired note",
+            source=Source(kind="conversation", id="note", quote="Expired note"),
+            expires_at=datetime.now(UTC) - timedelta(days=1),
+        )
+        assert seed.status is MemoryStatus.ACTIVE
+
+        def worker(instance: Instance) -> int:
+            barrier.wait()
+            return instance.generate_maintenance_proposals("tenant-a").proposals.__len__()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            created = list(executor.map(worker, (first, second)))
+    finally:
+        first.close()
+        second.close()
+
+    with Instance(path) as instance:
+        proposals = instance.maintenance_proposals("tenant-a")
+        assert len(proposals) == 1
+        assert sum(created) == 1
+
+
 def test_maintenance_respects_tenant_isolation(
     engram: Engram, source: Callable[..., Source]
 ) -> None:
