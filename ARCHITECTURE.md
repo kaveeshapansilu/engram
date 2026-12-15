@@ -122,6 +122,9 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
     slow or hostile; it must not hold the SQLite write lock.
 14. A proposal records the version, evidence and link state it was generated
     from. Apply refuses a proposal when any of those moved.
+15. Maintenance changes memory only through a pending proposal. Hard deletion is
+    opt in, protected memories are refused, and generated summaries are marked
+    derived and unverified.
 
 ## Transactions and concurrency
 
@@ -369,6 +372,41 @@ reason in an audited update.
 `explain()` returns the current row, evidence, every version, directional links,
 related proposals and recent audit events. It is a read model over existing rows,
 not a second source of truth.
+
+## Maintenance
+
+Maintenance items live in their own `maintenance_proposals` table instead of
+being forced into reasoning verdicts. They reuse the proposal mechanics that
+matter: deterministic generation, an idempotency key, a base-state digest per
+memory, one transaction per application, and an audit event.
+
+`RetentionPolicy` is the whole policy surface. Its defaults only expire memories
+with an explicit `expires_at`. Archiving by age, hard deletion, merging and
+summarizing are opt in. Protection is an importance threshold plus kind and tag
+sets; it is checked during generation and again in the delete path, so a memory
+that becomes important between proposal and application is not removed.
+
+Archival is an ordinary invalidation: content, evidence and versions stay, and
+`restore()` can bring the row back with a new version. Hard deletion is separate,
+requires `allow_hard_delete`, and reuses `forget()` semantics: dependents are
+retired first so they never point at a missing row.
+
+Duplicate merging is deliberately narrow. It only groups exact normalized
+content of the same kind, never groups a pair with a `contradicts` edge, picks
+the best-evidenced copy as the survivor, copies evidence rows with `INSERT OR
+IGNORE`, repoints dependency edges when the cycle check allows it, and invalidates
+the loser with a `supersedes` link. It does not merge near-duplicates; a fuzzy
+merge would need a measured threshold and a stronger review path.
+
+Summarization is extractive. The new content is a bounded join of existing
+quotes, every quote stays attached as evidence, the inputs are `depends_on`
+parents, and the row is marked derived and unverified with confidence 0.0.
+There is no model call and nothing in the engine treats the summary as a fact.
+
+`run_maintenance()` generates at most `max_actions` items and, when not a dry
+run, applies them one at a time. There is no scheduler, thread or implicit
+background work. A caller that wants periodic maintenance calls it on its own
+schedule.
 
 ## Security boundaries
 

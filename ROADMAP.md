@@ -169,7 +169,7 @@ Known limit: current recall answers "what was valid at this instant" and can
 include a retired memory when asked for history. It does not reconstruct the
 transaction-time belief state, and it does not rewrite old content versions.
 
-## M4: Adaptive memory intelligence
+## M4: Adaptive memory intelligence (done)
 
 - Consolidation and conservative duplicate merging with explicit evidence.
 - Evidence-preserving summaries, never treated as verified facts.
@@ -178,6 +178,15 @@ transaction-time belief state, and it does not rewrite old content versions.
 - Memory health diagnostics and expiry cleanup.
 - A bounded maintenance pipeline, optionally scheduled by the caller, with
   dry-run previews and idempotent execution.
+
+Landed: schema version 8 with `maintenance_proposals`; `RetentionPolicy`,
+`MaintenanceAction`, `MaintenanceProposal`, `MaintenanceReport`,
+`MemoryAssessment` and `MemoryHealth`; `generate_maintenance_proposals()`,
+`maintenance_proposals()`, `get_maintenance_proposal()`,
+`apply_maintenance_proposal()`, `reject_maintenance_proposal()`,
+`run_maintenance()`, `health()`, `assess()` and `restore()`; exact duplicate
+merging, extractive summaries, archive/expire/forget actions and stale-state
+protection. `stats()` reports pending and stale maintenance proposals.
 
 Acceptance: maintenance is conservative by default, reversible where possible,
 keeps provenance and dependency correctness, and never runs inference inside a

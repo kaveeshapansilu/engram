@@ -154,6 +154,22 @@ proposal detail or audit event. Do not put credentials in a provider's `name` or
 `model`; they are stored and returned. As with embeddings, the caller owns the
 provider's data boundary and must not log raw requests or responses.
 
+## Maintenance
+
+Maintenance is dry run by default and every change is stored as a pending
+proposal first. Hard deletion requires `allow_hard_delete` and an explicit
+`forget_after_days`; it is never the default action. A protected memory
+(importance, kind or tag) is refused at generation and re-checked at apply, so a
+memory that becomes important between preview and application is not removed.
+Archiving invalidates the row and keeps content, evidence and versions, which is
+the reversible path.
+
+Merges only combine exact duplicate content, copy evidence rows rather than
+discarding them, and refuse to merge a pair with an explicit contradiction.
+Summaries are deterministic joins of existing quotes, carry
+`{"verified": False}`, and have no authority in conflict resolution. No
+maintenance action calls a provider or downloads a model.
+
 ## Secrets
 
 The core does not read environment variables for credentials and does not make

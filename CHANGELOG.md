@@ -48,6 +48,14 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - `explain()` returning evidence, versions, links, proposals and audit for one
   memory
 - `benchmarks/reasoning_eval.py` and `benchmarks/graph_bench.py`
+- Reviewable maintenance proposals (schema version 8) with `RetentionPolicy`,
+  `generate_maintenance_proposals()`, `apply_maintenance_proposal()`,
+  `reject_maintenance_proposal()` and `run_maintenance()`
+- `health()` diagnostics, `assess()` importance/freshness scoring and `restore()`
+  for reversible archival
+- Exact duplicate merging with evidence union and dependency repointing, and
+  extractive summaries marked derived and unverified
+- Stale-state protection, idempotent generation and policy bounds for maintenance
 
 ### Changed
 
@@ -66,6 +74,7 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - The dependency cycle check no longer walks descendants when nothing depends on
   the node being linked. Building a 1,000-node chain dropped from 14.8 s to
   273 ms; cycle detection is unchanged for edges that could close a loop.
+- `stats()` reports pending and stale maintenance proposals.
 - `stats()` reports pending and stale reasoning proposals.
 - The labeled retrieval fixture gives the old office claim a closed validity
   window, so `outdated` is no longer an expected failure.
@@ -84,6 +93,10 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - Proposals are never applied automatically.
 - The dependency-graph benchmark stops at 1,000 nodes, and chain insertion is
   superlinear because the cycle check walks descendants.
+- Maintenance merges exact normalized duplicates only. Near-duplicate detection
+  is not implemented and no threshold was measured.
+- Summaries are extractive joins of existing quotes, not model paraphrases, and
+  are marked unverified. No summary quality was evaluated.
 
 ## 0.2.0 - 2026-12-15
 

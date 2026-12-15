@@ -419,6 +419,46 @@ events for one memory. It reads existing rows and performs no inference.
 different number on a shared subject and otherwise says there is not enough
 evidence. It is deterministic, not a model, and it does not propose supersession.
 
+
+## Maintenance
+
+Maintenance is a reviewable pipeline, not a background daemon. It generates
+items from stored rows, stores them as pending proposals, and changes nothing
+until you apply one. The default policy only expires memories whose caller
+supplied `expires_at`:
+
+```python
+health = engram.health("user:alice")
+preview = engram.run_maintenance("user:alice")  # dry run
+report = engram.run_maintenance("user:alice", dry_run=False)
+for proposal in report.applied:
+    print(proposal.action, proposal.memory_ids)
+```
+
+Archiving marks a memory invalidated and keeps its content, evidence and history.
+`restore()` brings an archived memory back. Hard deletion is a separate opt-in
+(`allow_hard_delete=True` with `forget_after_days`), refuses protected memories,
+and propagates to dependents that lose their justification. Configure
+importance, kind and tag protection with `RetentionPolicy`; protected memories
+are never merged, summarized or forgotten, though an explicit `expires_at` is
+still honoured.
+
+With `allow_merges=True`, exact duplicate content is proposed for merging. The
+survivor is the best-evidenced, most important, oldest copy. Evidence is copied
+across, dependents are repointed when that cannot create a cycle, and the loser
+is invalidated rather than deleted.
+
+With `allow_summaries=True`, memories sharing a tag are summarized into a new
+memory whose content is a bounded join of their existing quotes. The original
+quotes remain as evidence and as `depends_on` inputs, and the summary carries
+`{"derived": "summary", "verified": False}` at confidence 0.0. It is not a
+verified fact and nothing treats it as one.
+
+Nothing here calls a model. `run_maintenance` is bounded by
+`RetentionPolicy.max_actions`, generation is idempotent for an unchanged
+snapshot, and proposals apply transactionally with the same stale-state check as
+reasoning proposals.
+
 ## Core ideas
 
 **Evidence first.** `remember()` requires a `Source` containing the exact quote
@@ -488,6 +528,14 @@ database.
 | `evidence(tenant, id)` | Read provenance for a memory |
 | `explain(tenant, id)` | Read evidence, history, links, proposals and audit together |
 | `history(tenant, id)` | Read version snapshots |
+| `health(tenant, ...)` | Count expired, stale, duplicate and protected memories |
+| `assess(tenant, id, ...)` | Score importance, freshness and support for one memory |
+| `generate_maintenance_proposals(tenant, ...)` | Preview or store bounded maintenance items |
+| `maintenance_proposals(tenant, ...)` | Inspect maintenance proposals by status |
+| `apply_maintenance_proposal(tenant, id)` | Apply one item transactionally |
+| `reject_maintenance_proposal(tenant, id)` | Reject a pending item with a reason |
+| `run_maintenance(tenant, dry_run=True)` | One bounded pass, dry run by default |
+| `restore(tenant, id)` | Bring an invalidated memory back to active |
 | `audit(tenant, ...)` | Read append-only audit events |
 | `embed_pending(tenant, ...)` | Backfill vectors for memories missing one |
 | `extract_candidates(tenant, text, ...)` | Validate extraction output without writing |
