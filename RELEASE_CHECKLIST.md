@@ -37,6 +37,23 @@ finished release.
 - Bug reports against an unpublished checkout are still useful; include the
   commit id and the exact command.
 
+## Publishing
+
+The release workflow is manual and runs against an existing annotated tag:
+
+```bash
+gh workflow run release.yml --ref v0.3.0a1 -f version=0.3.0a1
+```
+
+It builds the wheel, sdist and `SHA256SUMS`, pushes
+`ghcr.io/kaveeshapansilu/engram:<version>` as a private package, and creates or
+updates the GitHub pre-release. PyPI publishing is off by default.
+
+Before passing `-f publish_pypi=true`, add a pending trusted publisher on PyPI
+for project `engram-py`, owner `kaveeshapansilu`, repository `engram`, workflow
+`release.yml` and environment `pypi`. The publish job uses OIDC; no API token is
+stored in the repository.
+
 ## Checks
 
 Run these before tagging a candidate. Record the commit id and the output.

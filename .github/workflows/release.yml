@@ -1,12 +1,35 @@
-name: release-build
+name: release
 
-# Builds and verifies artifacts. It never publishes, uploads a release or pushes
-# an image. Publishing is a manual maintainer step.
+# Publishes an existing annotated tag. It is manual on purpose: pushing a tag
+# builds and checks artifacts but never creates a release or pushes an image.
+# Run it against the tag ref, for example:
+#
+#   gh workflow run release.yml --ref v0.3.0a1 -f version=0.3.0a1
+#
+# PyPI publishing stays off unless publish_pypi is explicitly true and the
+# `pypi` environment is configured as a trusted publisher for engram-py.
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
+    inputs:
+      version:
+        description: "Version without the leading v, for example 0.3.0a1"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark the GitHub release as a pre-release"
+        required: true
+        default: true
+        type: boolean
+      publish_pypi:
+        description: "Publish the built distributions to PyPI"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -16,6 +39,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the annotated tag matches the input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          test "${GITHUB_REF}" = "refs/tags/v${VERSION}"
+          test "$(git cat-file -t "v${VERSION}")" = tag
+          test "$(git rev-parse "v${VERSION}^{commit}")" = "${GITHUB_SHA}"
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -24,26 +56,27 @@ jobs:
         run: uv build
       - name: Check distribution metadata
         run: uvx twine check dist/*
-      - name: Verify tag matches the package version
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Verify the packaged version
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          python - "${{ github.ref_name }}" <<'PY'
+          python - "$VERSION" <<'PY'
           import pathlib
           import sys
           import zipfile
 
-          tag = sys.argv[1].lstrip("v")
+          expected = sys.argv[1]
           wheel = next(pathlib.Path("dist").glob("*.whl"))
           with zipfile.ZipFile(wheel) as archive:
-              version = next(
+              metadata = next(
                   name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
               )
-              text = archive.read(version).decode()
+              text = archive.read(metadata).decode()
           packaged = next(
               line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("Version: ")
           )
-          if packaged != tag:
-              raise SystemExit(f"tag {tag} does not match package version {packaged}")
+          if packaged != expected:
+              raise SystemExit(f"package version {packaged} does not match {expected}")
           PY
       - name: Install the wheel in a clean environment
         run: |
@@ -51,9 +84,102 @@ jobs:
           uv pip install --python /tmp/release-venv/bin/python dist/*.whl
           /tmp/release-venv/bin/python -c "import engram; print(engram.__version__)"
           /tmp/release-venv/bin/engram --help > /dev/null
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Write checksums
+        run: cd dist && sha256sum ./*.whl ./*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
         with:
-          name: engram-py-dist
+          name: release-dist
           path: dist/
           if-no-files-found: error
+
+  container:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the private image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ inputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.title=Engram
+            org.opencontainers.image.description=Local-first memory infrastructure for AI agents
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Record the image digest
+        run: |
+          echo "image=ghcr.io/${{ github.repository }}:${{ inputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=sha256:${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report package visibility and repository link
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "/user/packages/container/engram" \
+            --jq '"visibility=\(.visibility) repository=\(.repository.full_name // "unlinked")"'
+
+  release:
+    needs: [build, container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the annotated tag exists
+        env:
+          VERSION: ${{ inputs.version }}
+        run: test "$(git cat-file -t "v${VERSION}")" = tag
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Create or update the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: Engram v${{ inputs.version }}
+          body_path: docs/releases/v${{ inputs.version }}.md
+          prerelease: ${{ inputs.prerelease }}
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+  pypi:
+    needs: build
+    if: ${{ inputs.publish_pypi }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Select the distributions
+        run: |
+          mkdir pypi-dist
+          cp dist/*.whl dist/*.tar.gz pypi-dist/
+      - name: Publish to PyPI with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
