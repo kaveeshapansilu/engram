@@ -54,6 +54,7 @@ from engram.models import (
     AuditEvent,
     CandidateRejection,
     Contradiction,
+    DependencyReassessment,
     Evidence,
     EvidenceKind,
     ExtractedCandidate,
@@ -3355,8 +3356,28 @@ class Engram:
         targets = self._transitive_dependents(conn, tenant, source_id) if cascade else set()
         if include_source:
             targets.add(source_id)
+        dying, retained = self._surviving_dependents(
+            conn,
+            tenant=tenant,
+            source_id=source_id,
+            candidates=targets,
+        )
+        for memory_id, supporting_ids in retained.items():
+            self._audit(
+                conn,
+                tenant=tenant,
+                action="dependency.retained",
+                memory_id=memory_id,
+                actor=actor,
+                detail={
+                    "source_id": source_id,
+                    "supporting_ids": list(supporting_ids),
+                    "reason": reason,
+                },
+                created_at=now,
+            )
         invalidated: list[str] = []
-        for memory_id in sorted(targets):
+        for memory_id in sorted(dying):
             retired = self._retire_memory(
                 conn,
                 tenant=tenant,
@@ -3369,6 +3390,146 @@ class Engram:
             if retired is not None:
                 invalidated.append(memory_id)
         return invalidated
+
+    def _surviving_dependents(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        source_id: str,
+        candidates: set[str],
+    ) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+        """Work out which dependents keep an independent justification.
+
+        Start with every candidate dead and remove the ones that have an active
+        parent or supporter outside the dead set. Removing a survivor can make a
+        child survivable too, so repeat until the set stops changing. The source
+        itself never survives; it is the thing being retired or deleted.
+        """
+        dying = set(candidates)
+        dead = {source_id, *dying}
+        retained: dict[str, tuple[str, ...]] = {}
+        changed = True
+        while changed:
+            changed = False
+            for memory_id in sorted(dying):
+                if memory_id == source_id:
+                    continue
+                support = self._alternative_support(conn, tenant, memory_id, dead)
+                if not support:
+                    continue
+                dying.discard(memory_id)
+                dead.discard(memory_id)
+                retained[memory_id] = tuple(support)
+                changed = True
+        return dying, retained
+
+    def _alternative_support(
+        self,
+        conn: sqlite3.Connection,
+        tenant: str,
+        memory_id: str,
+        dead: set[str],
+    ) -> list[str]:
+        rows = conn.execute(
+            """
+            SELECT l.to_id AS supporter
+            FROM memory_links AS l
+            JOIN memories AS parent
+              ON parent.tenant_id = l.tenant_id AND parent.id = l.to_id
+            WHERE l.tenant_id = ? AND l.from_id = ? AND l.relation = 'depends_on'
+              AND parent.status = 'active'
+              AND l.to_id NOT IN (SELECT value FROM json_each(?))
+            UNION
+            SELECT l.from_id AS supporter
+            FROM memory_links AS l
+            JOIN memories AS source
+              ON source.tenant_id = l.tenant_id AND source.id = l.from_id
+            WHERE l.tenant_id = ? AND l.to_id = ? AND l.relation = 'supports'
+              AND source.status = 'active'
+              AND l.from_id NOT IN (SELECT value FROM json_each(?))
+            ORDER BY supporter ASC
+            """,
+            (
+                tenant,
+                memory_id,
+                canonical_json(sorted(dead)),
+                tenant,
+                memory_id,
+                canonical_json(sorted(dead)),
+            ),
+        ).fetchall()
+        return [str(row["supporter"]) for row in rows]
+
+    def reassess_dependents(
+        self,
+        tenant_id: str,
+        memory_id: str,
+        *,
+        actor: str = "api",
+        cascade: bool = True,
+    ) -> DependencyReassessment:
+        """Retire dependents that lost every justification, keep the rest.
+
+        This is the repair operation for a graph that was changed with
+        ``cascade=False``, or for a source that was retired before alternative
+        support was considered. Retained memories are audited, not rewritten.
+        """
+        tenant = self._tenant(tenant_id)
+        memory_id = self._memory_id(memory_id)
+        actor = self._actor(actor)
+        if not isinstance(cascade, bool):
+            raise InvalidInputError("cascade must be a boolean")
+        now = utc_now()
+        with self._db.write() as conn:
+            if self._fetch_memory_row(conn, tenant, memory_id) is None:
+                raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
+            candidates = self._transitive_dependents(conn, tenant, memory_id) if cascade else set()
+            dying, retained = self._surviving_dependents(
+                conn,
+                tenant=tenant,
+                source_id=memory_id,
+                candidates=candidates,
+            )
+            retired: list[str] = []
+            for dependent_id in sorted(dying - {memory_id}):
+                row = conn.execute(
+                    "SELECT status FROM memories WHERE tenant_id = ? AND id = ?",
+                    (tenant, dependent_id),
+                ).fetchone()
+                if row is None or str(row["status"]) != MemoryStatus.ACTIVE.value:
+                    continue
+                retired_memory = self._retire_memory(
+                    conn,
+                    tenant=tenant,
+                    memory_id=dependent_id,
+                    status=MemoryStatus.INVALIDATED,
+                    reason=f"dependency {memory_id} has no surviving support",
+                    actor=actor,
+                    now=now,
+                )
+                if retired_memory is not None:
+                    retired.append(dependent_id)
+            self._audit(
+                conn,
+                tenant=tenant,
+                action="dependency.reassessed",
+                memory_id=memory_id,
+                actor=actor,
+                detail={
+                    "retained": sorted(retained),
+                    "retired": retired,
+                    "retained_by": {key: list(value) for key, value in retained.items()},
+                },
+                created_at=now,
+            )
+        return DependencyReassessment(
+            tenant_id=tenant,
+            memory_id=memory_id,
+            retained=tuple(sorted(retained)),
+            retired=tuple(retired),
+            retained_by={key: tuple(value) for key, value in retained.items()},
+        )
 
     def _memory_from_row(self, row: sqlite3.Row) -> Memory:
         return Memory(

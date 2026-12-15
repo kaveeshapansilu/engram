@@ -176,3 +176,61 @@ def test_winner_must_be_one_of_the_pair(engram: Engram, source: Callable[..., So
 
     with pytest.raises(InvalidInputError):
         engram.resolve_contradiction("tenant-a", a.id, b.id, winner_id=c.id)
+
+
+def test_dependent_survives_when_another_parent_is_still_active(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    root = engram.remember("tenant-a", "Root fact", source=source("root"))
+    left = engram.remember("tenant-a", "Left branch", source=source("left"))
+    right = engram.remember("tenant-a", "Right branch", source=source("right"))
+    leaf = engram.remember("tenant-a", "Leaf fact", source=source("leaf"))
+    engram.link("tenant-a", left.id, root.id)
+    engram.link("tenant-a", leaf.id, left.id)
+    engram.link("tenant-a", leaf.id, right.id)
+
+    engram.invalidate("tenant-a", root.id, reason="root is stale")
+
+    assert engram.get("tenant-a", left.id).status is MemoryStatus.INVALIDATED
+    assert engram.get("tenant-a", right.id).status is MemoryStatus.ACTIVE
+    assert engram.get("tenant-a", leaf.id).status is MemoryStatus.ACTIVE
+    audit = engram.audit("tenant-a", memory_id=leaf.id)
+    assert any(event.action == "dependency.retained" for event in audit)
+
+
+def test_support_edge_is_an_alternative_justification(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    root = engram.remember("tenant-a", "Root fact", source=source("root"))
+    dependent = engram.remember("tenant-a", "Dependent fact", source=source("dependent"))
+    supporter = engram.remember("tenant-a", "Independent support", source=source("support"))
+    engram.link("tenant-a", dependent.id, root.id)
+    engram.link("tenant-a", supporter.id, dependent.id, relation=LinkRelation.SUPPORTS)
+
+    engram.invalidate("tenant-a", root.id, reason="root is stale")
+
+    assert engram.get("tenant-a", dependent.id).status is MemoryStatus.ACTIVE
+    assert engram.get("tenant-a", supporter.id).status is MemoryStatus.ACTIVE
+
+
+def test_reassess_dependents_repairs_a_skipped_cascade(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    root = engram.remember("tenant-a", "Root fact", source=source("root"))
+    unsupported = engram.remember("tenant-a", "Unsupported child", source=source("child"))
+    supported = engram.remember("tenant-a", "Supported child", source=source("child2"))
+    other = engram.remember("tenant-a", "Other parent", source=source("other"))
+    engram.link("tenant-a", unsupported.id, root.id)
+    engram.link("tenant-a", supported.id, root.id)
+    engram.link("tenant-a", supported.id, other.id)
+
+    engram.invalidate("tenant-a", root.id, reason="root is stale", cascade=False)
+    assert engram.get("tenant-a", unsupported.id).status is MemoryStatus.ACTIVE
+
+    report = engram.reassess_dependents("tenant-a", root.id)
+
+    assert report.retired == (unsupported.id,)
+    assert report.retained == (supported.id,)
+    assert report.retained_by[supported.id] == (other.id,)
+    assert engram.get("tenant-a", unsupported.id).status is MemoryStatus.INVALIDATED
+    assert engram.get("tenant-a", supported.id).status is MemoryStatus.ACTIVE

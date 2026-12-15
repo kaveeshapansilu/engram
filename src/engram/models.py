@@ -679,6 +679,18 @@ class IngestionReport(BaseModel):
         return not self.chunk_errors
 
 
+class DependencyReassessment(BaseModel):
+    """What happened when a memory's dependents were checked for support."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    memory_id: str
+    retained: tuple[str, ...] = ()
+    retired: tuple[str, ...] = ()
+    retained_by: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+
+
 class ReasoningProposalStatus(StrEnum):
     PENDING = "pending"
     APPLIED = "applied"
