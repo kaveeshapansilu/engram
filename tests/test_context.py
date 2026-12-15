@@ -13,6 +13,7 @@ from engram.context import (
     ContextFormat,
     ContextPackage,
     ContextPolicy,
+    EncoderTokenCounter,
     EstimatedTokenCounter,
     context_digest,
     pack_context,
@@ -530,3 +531,88 @@ def test_a_bad_prediction_provider_is_rejected(
 
     with pytest.raises(InvalidInputError, match="sequence"):
         engram.predict_context("tenant-a", "billing", provider=BrokenProvider())
+
+
+class _WordEncoder:
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    def encode(self, text: str) -> list[int]:
+        self.seen.append(text)
+        return list(range(len(text.split())))
+
+
+def test_an_encoder_token_counter_counts_encoded_ids() -> None:
+    encoder = _WordEncoder()
+    counter = EncoderTokenCounter(encoder, name="word-encoder")
+
+    assert counter.exact is True
+    assert counter.count("one two three") == 3
+
+
+def test_an_encoder_must_expose_encode() -> None:
+    with pytest.raises(InvalidInputError, match="encode"):
+        EncoderTokenCounter(object(), name="broken")  # type: ignore[arg-type]
+
+
+def test_rendered_context_accounting_matches_the_encoder() -> None:
+    encoder = _WordEncoder()
+    counter = EncoderTokenCounter(encoder, name="word-encoder")
+    candidates = [
+        _candidate(_memory("mem-1", "The deploy runs on Friday"), relevance=1.0),
+        _candidate(_memory("mem-2", "The deploy is owned by the platform team"), relevance=0.5),
+    ]
+
+    package = pack_context(
+        tenant_id="tenant-a",
+        query="deploy",
+        candidates=candidates,
+        policy=ContextPolicy(max_tokens=200),
+        format=ContextFormat.plain(),
+        counter=counter,
+    )
+
+    assert package.tokens_used == len(encoder.encode(package.text))
+    assert package.tokens_used <= package.token_budget
+    assert package.exact_counting is True
+    assert sum(item.tokens for item in package.items) <= package.tokens_used
+
+
+def test_low_relevance_candidates_are_excluded_with_a_reason() -> None:
+    strong = _candidate(_memory("mem-strong", "billing deploys on Friday"), relevance=1.0)
+    weak = _candidate(_memory("mem-weak", "the analytics database is elsewhere"), relevance=0.3)
+
+    package = pack_context(
+        tenant_id="tenant-a",
+        query="billing deploy",
+        candidates=[strong, weak],
+        policy=ContextPolicy(max_tokens=200, min_relevance=0.5),
+        format=ContextFormat.plain(),
+        counter=CallableTokenCounter(_words, name="words"),
+    )
+
+    assert [item.memory.id for item in package.items] == ["mem-strong"]
+    assert package.excluded[0].memory_id == "mem-weak"
+    assert package.excluded[0].reason is ContextExclusionReason.LOW_RELEVANCE
+
+
+def test_the_relevance_floor_does_not_drop_dependency_context() -> None:
+    strong = _candidate(_memory("mem-strong", "billing deploys on Friday"), relevance=1.0)
+    parent = _candidate(
+        _memory("mem-parent", "the legacy integration is retired"),
+        relevance=0.0,
+        role="dependency",
+        dependency_of="mem-strong",
+    )
+
+    package = pack_context(
+        tenant_id="tenant-a",
+        query="billing deploy",
+        candidates=[strong, parent],
+        policy=ContextPolicy(max_tokens=200, min_relevance=0.5),
+        format=ContextFormat.plain(),
+        counter=CallableTokenCounter(_words, name="words"),
+    )
+
+    assert [item.memory.id for item in package.items] == ["mem-strong", "mem-parent"]
+    assert package.dependency_items == 1

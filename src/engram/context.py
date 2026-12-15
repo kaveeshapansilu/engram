@@ -106,6 +106,39 @@ def resolve_counter(counter: TokenCounter | None) -> TokenCounter:
     return counter
 
 
+class Encoder(Protocol):
+    """The slice of a tokenizer API this adapter needs (tiktoken, HF, etc.)."""
+
+    def encode(self, text: str) -> Sequence[int]: ...
+
+
+class EncoderTokenCounter:
+    """Count tokens with an object that exposes ``encode(text) -> ids``.
+
+    This is the adapter for a real tokenizer: ``tiktoken`` encodings,
+    HuggingFace tokenizers, and most model SDKs all fit. Keeping it structural
+    means the core does not depend on any of them. ``exact`` is True because the
+    caller supplied the encoder the model uses; that claim is only as good as
+    the encoder.
+    """
+
+    def __init__(self, encoder: Encoder, *, name: str) -> None:
+        if not callable(getattr(encoder, "encode", None)):
+            raise InvalidInputError("encoder must expose encode(text)")
+        if not isinstance(name, str) or not name.strip():
+            raise InvalidInputError("counter name must be a non-empty string")
+        self._encoder = encoder
+        self.name = name
+        self.exact = True
+
+    def count(self, text: str) -> int:
+        encoded = self._encoder.encode(text)
+        count = len(encoded)
+        if count < 0:
+            raise InvalidInputError("token encoder returned a negative length")
+        return count
+
+
 @runtime_checkable
 class ContextPredictionProvider(Protocol):
     """Optional source of extra queries for predictive recall.
@@ -207,6 +240,7 @@ class ContextPolicy(BaseModel):
     include_dependencies: bool = True
     dependency_depth: int = Field(default=1, ge=0, le=3)
     min_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    min_relevance: float = Field(default=0.0, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_policy(self) -> ContextPolicy:
@@ -264,6 +298,7 @@ class ContextItem(BaseModel):
 
 class ContextExclusionReason(StrEnum):
     BELOW_SCORE = "below_score"
+    LOW_RELEVANCE = "low_relevance"
     REDUNDANT = "redundant"
     BUDGET = "budget"
     OVERSIZED = "oversized"
@@ -416,6 +451,17 @@ def pack_context(
     excluded: list[ContextExclusion] = []
 
     for candidate in ordered:
+        # Dependencies have no direct lexical relevance by design; only the
+        # query-facing candidates are filtered on it.
+        if candidate.role == "recall" and candidate.score.relevance < policy.min_relevance:
+            excluded.append(
+                ContextExclusion(
+                    memory_id=candidate.memory.id,
+                    reason=ContextExclusionReason.LOW_RELEVANCE,
+                    score=candidate.score,
+                )
+            )
+            continue
         if candidate.score.total < policy.min_score:
             excluded.append(
                 ContextExclusion(
