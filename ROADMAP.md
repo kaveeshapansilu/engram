@@ -192,7 +192,7 @@ Acceptance: maintenance is conservative by default, reversible where possible,
 keeps provenance and dependency correctness, and never runs inference inside a
 write transaction. It works without a model.
 
-## M5: Context intelligence
+## M5: Context intelligence (done)
 
 - Token-budget-aware selection with pluggable counting and an explicit
   estimation fallback.
@@ -203,9 +203,28 @@ write transaction. It works without a model.
 - Deterministic predictive recall from task context or access patterns, with an
   optional provider that is never required.
 
-Acceptance: hard budgets include formatting overhead, exact tokenizer output is
-distinguished from estimates, and selection is measured against retrieval-only
-baselines.
+Landed: `ContextPolicy`, `ContextFormat`, `ContextScore`, `ContextCandidate`,
+`ContextItem`, `ContextExclusion`, `ContextExclusionReason` and `ContextPackage`
+in `context.py`; `TokenCounter`, `EstimatedTokenCounter` and
+`CallableTokenCounter`; `assemble_context()` and `predict_context()` on the
+engine; hard-budget rendering that includes headers, separators and provenance;
+redundancy by token-set overlap; depth-limited active dependency context; and
+`benchmarks/context_eval.py`.
+
+Acceptance: the token budget is a hard ceiling on the rendered block, the package
+reports `exact_counting` separately from `estimated_counting`, and selection is
+measured against a retrieval-only baseline. The evaluation uses 17 synthetic
+memories and 8 hand-labelled queries with a 90-token whitespace estimate. The
+retrieval-only arm scored 0.938 gold recall, 0.500 gold precision, 0.000 support
+recall, 2 forbidden inclusions and 67.0 mean tokens. The packing arm scored 1.000
+gold recall, 0.521 gold precision, 1.000 support recall, 2 forbidden inclusions,
+2 redundant exclusions, 4 dependency items and 75.8 mean tokens. The fixture is
+synthetic and the counter is an estimate; this is not a model evaluation. Both
+arms still admitted the two lexical distractors, so relevance scoring alone does
+not enforce a hard exclusion.
+
+Not done, and not claimed: model-specific tokenization, calibrated weights,
+compression or abstractive summaries, and evaluation on a real agent transcript.
 
 ## M6: Developer ecosystem
 

@@ -170,6 +170,20 @@ Summaries are deterministic joins of existing quotes, carry
 `{"verified": False}`, and have no authority in conflict resolution. No
 maintenance action calls a provider or downloads a model.
 
+## Context packing
+
+Context assembly is read-only. It emits memory content, confidence, tags,
+evidence quotes and source ids, but not memory metadata or provider secrets. A
+caller that treats the packed block as untrusted input should keep doing that:
+provenance is not a trust upgrade, and a summary remains marked unverified.
+
+The token budget is a hard ceiling on the rendered text. A caller-supplied
+`TokenCounter` is trusted to report its own count and exactness; anything that
+claims `exact=True` is taken at its word, so wrap a tokenizer you actually trust.
+Prediction providers may only return query strings. They cannot choose ids, read
+rows or bypass scoring, and their suggestions are bounded in count and length.
+No context method calls a model on its own.
+
 ## Secrets
 
 The core does not read environment variables for credentials and does not make

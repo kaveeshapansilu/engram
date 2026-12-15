@@ -125,6 +125,8 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
 15. Maintenance changes memory only through a pending proposal. Hard deletion is
     opt in, protected memories are refused, and generated summaries are marked
     derived and unverified.
+16. Context packing never exceeds the rendered token budget, counts the framing
+    it emits, and says whether the counter was exact or an estimate.
 
 ## Transactions and concurrency
 
@@ -407,6 +409,39 @@ There is no model call and nothing in the engine treats the summary as a fact.
 run, applies them one at a time. There is no scheduler, thread or implicit
 background work. A caller that wants periodic maintenance calls it on its own
 schedule.
+
+## Context assembly
+
+Retrieval and assembly are separate layers. Recall answers what matches and
+returns scored results. `context.py` takes those results, scores them with the
+caller's weights, removes redundancy, adds dependency context and renders the
+result under a hard budget.
+
+The budget check re-renders the whole block after every candidate, so the cost
+of headers, separators and provenance is included rather than estimated
+separately. That is slower than summing item counts and it is the only way to
+keep "hard budget" honest across tokenizers that do not add cleanly. An item
+that cannot fit is excluded instead of silently truncated.
+
+Counters are a protocol. The built-in character estimate labels itself
+`exact=False`; a caller can wrap the target model's tokenizer and claim
+exactness. The package records both the counter name and the estimate flag, so
+downstream code does not have to guess which one it got.
+
+Scoring is additive and transparent: normalised relevance, importance,
+freshness, evidence breadth/trust and optional access frequency. Redundancy is
+token-set Jaccard, not an embedding similarity, because it is deterministic and
+cheap. Dependency assembly adds active `depends_on` parents of selected items,
+depth-limited and after the primary candidates, so supporting context never
+displaces the thing the query asked for.
+
+`predict_context()` is deterministic when no provider is supplied: the task is
+the query, and access frequency is a policy weight. A provider may suggest up to
+four extra query strings. Suggestions are validated and fused by reciprocal
+rank. The provider cannot supply ids or content.
+
+Context assembly is read-only. It does not mutate access counters, create
+summaries or call an embedding model beyond whatever recall itself needs.
 
 ## Security boundaries
 

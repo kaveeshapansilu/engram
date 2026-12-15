@@ -459,6 +459,54 @@ Nothing here calls a model. `run_maintenance` is bounded by
 snapshot, and proposals apply transactionally with the same stale-state check as
 reasoning proposals.
 
+## Context packing
+
+`recall()` returns a ranking. `assemble_context()` turns that ranking into a
+token-budgeted block with the provenance still attached:
+
+```python
+from engram import CallableTokenCounter, ContextFormat, ContextPolicy
+
+context = engram.assemble_context(
+    "user:alice",
+    "what should I know before the billing deploy",
+    policy=ContextPolicy(max_tokens=1200, reserve_tokens=200),
+    format=ContextFormat.markdown(),
+    counter=CallableTokenCounter(count_tokens, name="my-model", exact=True),
+)
+
+print(context.text)
+for item in context.items:
+    print(item.memory.id, item.score.total, item.tokens)
+for exclusion in context.excluded:
+    print(exclusion.memory_id, exclusion.reason)
+```
+
+The budget is a hard ceiling on the rendered text. Headers, separators,
+confidence lines and evidence quotes are all counted. Without a counter the
+package uses an explicit character estimate and reports
+`estimated_counting=True`; a real tokenizer wrapped in `CallableTokenCounter`
+reports `exact_counting=True`. It never silently claims to be exact.
+
+Selection combines normalised relevance with importance, freshness and evidence
+support. The weights live in `ContextPolicy`. Candidates are scored once, then
+near-duplicates are dropped by token-set overlap, and active `depends_on`
+parents of selected memories are added as supporting context when the budget
+allows. Every selected item carries its evidence; every excluded candidate
+records `below_score`, `redundant`, `budget`, `oversized` or `max_items`.
+
+`predict_context()` is the predictive path. It uses the task itself as the first
+query, fuses any optional provider-suggested queries by reciprocal rank, and can
+weight access frequency. The provider only returns query strings. It cannot read
+rows or choose memories, and the method works without one.
+
+```python
+context = engram.predict_context("user:alice", "prepare the importer handover")
+```
+
+Neither method calls a model or writes to the store. Context assembly does not
+increment access counters; use `recall()` when you want that signal to move.
+
 ## Core ideas
 
 **Evidence first.** `remember()` requires a `Source` containing the exact quote
@@ -536,6 +584,8 @@ database.
 | `reject_maintenance_proposal(tenant, id)` | Reject a pending item with a reason |
 | `run_maintenance(tenant, dry_run=True)` | One bounded pass, dry run by default |
 | `restore(tenant, id)` | Bring an invalidated memory back to active |
+| `assemble_context(tenant, query, ...)` | Pack recall results into a hard token budget with provenance |
+| `predict_context(tenant, task, ...)` | Pack context using task terms, optional provider queries and access frequency |
 | `audit(tenant, ...)` | Read append-only audit events |
 | `embed_pending(tenant, ...)` | Backfill vectors for memories missing one |
 | `extract_candidates(tenant, text, ...)` | Validate extraction output without writing |

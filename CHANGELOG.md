@@ -56,6 +56,15 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - Exact duplicate merging with evidence union and dependency repointing, and
   extractive summaries marked derived and unverified
 - Stale-state protection, idempotent generation and policy bounds for maintenance
+- `assemble_context()` for hard-budget context packing with provenance,
+  redundancy reduction and dependency-aware assembly
+- `predict_context()` for deterministic predictive recall, with an optional
+  query-suggestion provider and an access-frequency weight
+- `TokenCounter`, `EstimatedTokenCounter` and `CallableTokenCounter`, plus
+  explicit `exact_counting`/`estimated_counting` reporting on the package
+- `ContextPolicy`, `ContextFormat`, `ContextPackage` and per-candidate
+  `ContextExclusion` reasons
+- `benchmarks/context_eval.py`, comparing packing with a retrieval-only arm
 
 ### Changed
 
@@ -97,6 +106,15 @@ Retrieval hardening and evidence-backed extraction. The package is not published
   is not implemented and no threshold was measured.
 - Summaries are extractive joins of existing quotes, not model paraphrases, and
   are marked unverified. No summary quality was evaluated.
+- Context weights and the redundancy threshold are not calibrated. The context
+  evaluation is a 17-memory synthetic fixture with a whitespace token estimate,
+  and both arms let two lexical distractors through.
+- The default token counter is an estimate and can undercount scripts where
+  characters are denser than four per token. Pass a real counter when the budget
+  matters.
+- Packing re-renders the block for every candidate so the hard budget includes
+  framing, which is quadratic in the selected item count. The item ceiling bounds
+  the damage.
 
 ## 0.2.0 - 2026-12-15
 
