@@ -41,6 +41,8 @@ Retrieval hardening and evidence-backed extraction. The package is not published
   `apply_proposal()` and `reject_proposal()`
 - Stale-version protection, per-snapshot idempotency keys and transactional
   application for proposals
+- A base-state digest on proposals (schema version 7), so appended evidence or a
+  changed dependency/support link also marks a proposal stale
 - `reassess_dependents()` and alternative `depends_on`/`supports` justification
   during cascading invalidation
 - `explain()` returning evidence, versions, links, proposals and audit for one
@@ -61,6 +63,9 @@ Retrieval hardening and evidence-backed extraction. The package is not published
   reciprocal rank fusion accepts optional weights.
 - Cascading invalidation now keeps a dependent when another active parent or a
   `supports` edge survives, and audits the retention.
+- The dependency cycle check no longer walks descendants when nothing depends on
+  the node being linked. Building a 1,000-node chain dropped from 14.8 s to
+  273 ms; cycle detection is unchanged for edges that could close a loop.
 - `stats()` reports pending and stale reasoning proposals.
 - The labeled retrieval fixture gives the old office claim a closed validity
   window, so `outdated` is no longer an expected failure.

@@ -135,9 +135,11 @@ not applied in place.
 
 Proposal generation runs outside the write transaction, so a slow provider cannot
 hold SQLite's write lock. Storage re-reads both memories and drops the pair if
-either changed. Applying a proposal re-checks the stored base versions in one
-transaction. If either moved, the proposal is marked stale and the application
-raises `ConflictError` rather than writing against content the provider never saw.
+either changed. A proposal records a digest of the content version, evidence and
+links it was shown. Applying re-checks that digest and the base versions in one
+transaction. If a version, evidence row or link moved, the proposal is marked
+stale and application raises `ConflictError` rather than writing against content
+the provider never saw.
 
 A proposal cannot silently retire a memory. Supersession requires both sides to
 be active, a winner that does not start earlier and a winner whose best trust

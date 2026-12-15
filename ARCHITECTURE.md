@@ -120,6 +120,8 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
     version moved is refused and the proposal is marked stale.
 13. Reasoning inference happens outside the write transaction. A provider can be
     slow or hostile; it must not hold the SQLite write lock.
+14. A proposal records the version, evidence and link state it was generated
+    from. Apply refuses a proposal when any of those moved.
 
 ## Transactions and concurrency
 
@@ -301,13 +303,16 @@ changes. Metadata-only changes do not need new evidence. A no-op patch returns
 the current memory and does not create a version.
 
 `invalidate()` retires a memory and, by default, every active memory that
-transitively depends on it. Before retiring a dependent, the engine checks
-whether another active parent or an incoming `supports` edge survives outside
-the dying set. If one does, the dependent stays active and the retention is
-audited with the supporting ids. `cascade=False` exists for callers that will
-repair dependents themselves; it is an explicit footgun, not the default.
-`reassess_dependents()` runs the same survivor calculation later, which repairs
-a skipped cascade without rewriting retained memories.
+transitively depends on it. The support rule is explicit: a dependent survives
+only if at least one active `depends_on` parent remains outside the dying set or
+an active memory has a `supports` edge into it. An inactive supporter is not a
+justification. Survivors propagate: if a retained child keeps its own dependents
+alive, those dependents stay too, because their parent is still active. Every
+retained memory is audited with the supporting ids.
+`cascade=False` exists for callers that will repair dependents themselves; it is
+an explicit footgun, not the default. `reassess_dependents()` runs the same
+survivor calculation later, which repairs a skipped cascade without rewriting
+retained memories.
 
 `forget()` invalidates active dependents and then hard-deletes the target. The
 alternative, leaving dependents pointing at a deleted row, is worse. Links are
@@ -343,7 +348,12 @@ or audit details.
 
 `apply_proposal()` is one transaction. An applied proposal returns unchanged. A
 rejected or stale one cannot be applied. If either base version differs from the
-current row, the proposal becomes `stale` and a `ConflictError` is raised.
+current row, the proposal becomes `stale` and a `ConflictError` is raised. The
+version counter alone is not enough: evidence can be attached and links can move
+without a content revision. Generation stores a digest of version, status,
+evidence and links for each side, and apply recomputes it. Either a moved version
+or a moved digest marks the proposal stale, so a decision is never applied to a
+snapshot the provider did not see.
 Otherwise the decision becomes either a `contradicts` link, a supersession, or
 nothing for `consistent` and `insufficient_evidence`. Supersession reuses the
 same guards as the direct API: both sides active, winner not earlier, and the

@@ -137,62 +137,78 @@ recall). The oracle pipeline applied 7 proposals, created 3 contradictions and 1
 supersession, and left nothing pending. These numbers describe the fixture and
 the baseline, not a model.
 
-The dependency-graph benchmark is honest about the cost: cascading invalidation
-of a 1,000-node chain took 474 ms median, and a 1,000-node star took 619 ms
-median. Building the chain was much slower than building the star because each
-`depends_on` insert walks the descendants of its target. That is a known
-limitation of the current cycle check, not a solved problem.
+The dependency-graph benchmark used to be worse: building a 1,000-node chain took
+14.8 s because every `depends_on` insert walked the descendants of its target.
+A new node has no dependents yet, so no path can lead back to it; the cycle check
+now short-circuits in that case and chain insertion at 1,000 nodes takes 273 ms.
+Traversal itself is unchanged at roughly 466 ms for a chain and 465 ms for a star.
+Cycle safety is still checked for every edge that could close a loop, and the
+1,000-node ceiling is a benchmark limit, not a scale claim.
 
 Not planned in M3: automatic application, a model requirement, a public
 contradiction benchmark, or full truth maintenance with nogoods.
 
-## M3.1: Consolidation and forgetting
+## M3.1: Reasoning hardening (done)
 
-- Duplicate and near-duplicate detection with an explicit merge operation.
-- Observation-style memories derived from multiple evidence rows, linked to
-  their inputs.
-- Decay and retention policies by kind, age, access and importance.
-- A maintenance command that expires working memory, proposes merges and reports
-  health. Proposals stay reviewable; no silent rewrites.
-- Health metrics: orphan rate, contradiction rate, stale dependents, evidence
-  coverage.
+- Dependency support is an explicit rule: a dependent stays active only while at
+  least one active `depends_on` parent or an active `supports` edge survives.
+  Retention propagates outward, and every retained memory is audited.
+- A reasoning proposal stores a digest of the content version, evidence and links
+  it was generated from. Appending evidence or changing a link makes the
+  proposal stale just like a content revision does.
+- Duplicate evidence and atomic ingestion replay are covered by regression tests:
+  the same source and quote is a no-op, a different source keeps independent
+  evidence, and a replayed atomic batch writes nothing.
+- The cycle check short-circuits when nothing depends on the new node. Chain
+  insertion at 1,000 nodes dropped from 14.8 s to 273 ms without weakening cycle
+  safety. Cascading traversal is unchanged.
+- Validity boundaries are tested: `valid_from` is inclusive and `valid_to` is
+  exclusive.
 
-Acceptance: consolidation is deterministic, versioned, reversible where
-possible, and every derived memory has a dependency path to its inputs.
+Known limit: current recall answers "what was valid at this instant" and can
+include a retired memory when asked for history. It does not reconstruct the
+transaction-time belief state, and it does not rewrite old content versions.
 
-## M4: Context optimization
+## M4: Adaptive memory intelligence
 
-- Token-budget-aware packing across memories and evidence.
-- Deduplication and conflict grouping before a context is returned.
-- Predictive recall based on current task context, with a measured hit rate.
-- A budget API that reports what was included, what was dropped and why.
+- Consolidation and conservative duplicate merging with explicit evidence.
+- Evidence-preserving summaries, never treated as verified facts.
+- Importance, freshness and retention policies. Adaptive forgetting protects
+  important memories and distinguishes archival from hard deletion.
+- Memory health diagnostics and expiry cleanup.
+- A bounded maintenance pipeline, optionally scheduled by the caller, with
+  dry-run previews and idempotent execution.
 
-Acceptance: a returned context never exceeds its budget, and the packer has
-tests for ties, conflicts, expired memories and large evidence quotes.
+Acceptance: maintenance is conservative by default, reversible where possible,
+keeps provenance and dependency correctness, and never runs inference inside a
+write transaction. It works without a model.
 
-## M5: Interfaces
+## M5: Context intelligence
 
-- FastAPI service with authentication hooks, tenant middleware and explicit
-  request limits.
-- MCP server exposing remember, recall, revise and forget.
-- TypeScript client generated from a stable schema.
-- A small Next.js inspector for local use. Read-only first.
-- OpenTelemetry instrumentation, off by default, with no content in spans.
+- Token-budget-aware selection with pluggable counting and an explicit
+  estimation fallback.
+- Relevance, importance, freshness and evidence-aware ranking, redundancy
+  reduction and dependency-aware assembly.
+- Uncertainty and provenance survive packing.
+- Configurable formatting and explainable inclusion/exclusion decisions.
+- Deterministic predictive recall from task context or access patterns, with an
+  optional provider that is never required.
 
-Acceptance: the HTTP surface has the same tenant and deletion semantics as the
-Python API, and no endpoint can be used without a tenant.
+Acceptance: hard budgets include formatting overhead, exact tokenizer output is
+distinguished from estimates, and selection is measured against retrieval-only
+baselines.
 
-## M6: Scale and operations
+## M6: Developer ecosystem
 
-- PostgreSQL and pgvector storage adapter with the same test suite.
-- Migrations and schema compatibility checks for both backends.
-- Docker image for the service and a local development compose file.
-- Soak tests for concurrent writers, large dependency graphs and long-running
-  maintenance jobs.
-- Cost and storage benchmarks with documented methodology.
+- Public Python API polish, FastAPI service with authentication and tenant
+  resolution, MCP server, and a CLI for operations and inspection.
+- Integration examples, a minimal Docker deployment and optional dependency
+  groups. The default install stays offline and lightweight.
+- Narrow MCP tools with explicit safeguards for destructive operations.
 
-Acceptance: the Postgres adapter passes the isolation and concurrency suite, and
-benchmarks are reproducible from a clean checkout.
+Acceptance: caller-supplied tenant identity is never trusted without
+authorization, network inputs are bounded, and documented examples run against a
+clean install.
 
 ## Not planned
 
