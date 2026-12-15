@@ -85,8 +85,8 @@ uv run python benchmarks/model_eval.py --model mistral:latest --json > /tmp/mode
 ```
 
 The run on the development machine used `mistral:latest` (7.2B Q4_K_M, digest
-`6577803aa9a0`). It made 16 calls, used 2,688 prompt tokens and 1,042 generated
-tokens, and took 58 seconds.
+`6577803aa9a0`). The final run made 16 calls, used about 2,700 prompt tokens and
+1,000 generated tokens, and took 66 seconds.
 
 | section | result |
 | --- | --- |
