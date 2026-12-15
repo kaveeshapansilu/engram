@@ -71,6 +71,19 @@ def test_dependency_cycles_are_rejected(engram: Engram, source: Callable[..., So
     assert engram.link("tenant-a", a.id, c.id) is True
 
 
+def test_cycle_check_still_sees_paths_into_existing_dependents(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    a = engram.remember("tenant-a", "Fact A", source=source("a"))
+    b = engram.remember("tenant-a", "Fact B", source=source("b"))
+    c = engram.remember("tenant-a", "Fact C", source=source("c"))
+    engram.link("tenant-a", a.id, b.id)
+    engram.link("tenant-a", b.id, c.id)
+
+    with pytest.raises(CycleError):
+        engram.link("tenant-a", c.id, b.id)
+
+
 def test_self_link_is_rejected(engram: Engram, source: Callable[..., Source]) -> None:
     memory = engram.remember("tenant-a", "Fact", source=source("fact"))
     with pytest.raises(CycleError):

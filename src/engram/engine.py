@@ -3339,6 +3339,33 @@ class Engram:
         return {str(row["id"]) for row in rows}
 
     def _would_cycle(self, conn: sqlite3.Connection, tenant: str, from_id: str, to_id: str) -> bool:
+        if from_id == to_id:
+            return True
+        # A cycle needs a path from `to_id` back to `from_id`. If nothing
+        # depends on `from_id` yet, no such path can end there, so the
+        # recursive walk is unnecessary. This is the common case when a new
+        # memory is linked to an existing graph: building a chain one edge at a
+        # time used to walk the whole remaining chain for every insert.
+        incoming = conn.execute(
+            """
+            SELECT 1 FROM memory_links
+            WHERE tenant_id = ? AND to_id = ? AND relation = 'depends_on'
+            LIMIT 1
+            """,
+            (tenant, from_id),
+        ).fetchone()
+        if incoming is None:
+            return False
+        outgoing = conn.execute(
+            """
+            SELECT 1 FROM memory_links
+            WHERE tenant_id = ? AND from_id = ? AND relation = 'depends_on'
+            LIMIT 1
+            """,
+            (tenant, to_id),
+        ).fetchone()
+        if outgoing is None:
+            return False
         row = conn.execute(
             """
             WITH RECURSIVE reachable(id) AS (
