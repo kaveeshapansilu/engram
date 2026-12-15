@@ -23,6 +23,10 @@ class EmbeddingError(EngramError):
     """An embedding provider failed or returned an unusable vector."""
 
 
+class ExtractionError(EngramError):
+    """An extraction provider failed or returned unusable output."""
+
+
 class NotFoundError(EngramError):
     """The requested memory does not exist in this tenant."""
 

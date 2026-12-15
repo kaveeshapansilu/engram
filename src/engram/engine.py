@@ -36,11 +36,26 @@ from engram.errors import (
     InvalidStateError,
     NotFoundError,
 )
+from engram.extraction import (
+    DEFAULT_MAX_CANDIDATES,
+    MAX_CHUNKS,
+    ExtractionProvider,
+    TextChunk,
+    chunk_text,
+    locate_quote,
+    normalize_source_text,
+    validate_candidates,
+)
 from engram.models import (
     AuditEvent,
+    CandidateRejection,
     Contradiction,
     Evidence,
     EvidenceKind,
+    ExtractedCandidate,
+    ExtractionPreview,
+    ExtractionRequest,
+    IngestionReport,
     LinkRelation,
     Memory,
     MemoryKind,
@@ -53,6 +68,7 @@ from engram.models import (
     RecallResult,
     Resolution,
     Source,
+    TrustLevel,
     canonical_json,
     content_sha256,
     from_db_timestamp,
@@ -70,6 +86,7 @@ from engram.models import (
     validate_model_id,
     validate_provider_id,
     validate_reason,
+    validate_source_id,
     validate_tenant_id,
 )
 from engram.retrieval import (
@@ -104,6 +121,19 @@ class _ScoredMemory:
     semantic_score: float | None = None
 
 
+@dataclass(frozen=True)
+class _ChunkExtraction:
+    chunk: TextChunk
+    source_id: str
+    accepted: tuple[ExtractedCandidate, ...]
+    rejections: tuple[CandidateRejection, ...]
+    error: str | None
+
+
+TRUST_LEVELS = frozenset({"user", "tool", "web", "document", "unknown"})
+MAX_EXTRACTION_CANDIDATES = 100
+
+
 class _RevisionRace(Exception):
     """Internal signal: the observed row version moved before the write."""
 
@@ -121,6 +151,7 @@ class Engram:
         *,
         busy_timeout_ms: int = 5_000,
         embedder: EmbeddingProvider | None = None,
+        extractor: ExtractionProvider | None = None,
     ) -> None:
         self._embed_lock = RLock()
         self._embedder = embedder
@@ -135,6 +166,11 @@ class Engram:
                 self._embedding_revision,
                 self._embedding_dimensions,
             ) = self._embedder_config(embedder)
+        self._extractor = extractor
+        self._extraction_provider: str | None = None
+        self._extraction_model: str | None = None
+        if extractor is not None:
+            self._extraction_provider, self._extraction_model = self._extractor_config(extractor)
         self._db = Database(path, busy_timeout_ms=busy_timeout_ms)
 
     @property
@@ -157,6 +193,14 @@ class Engram:
     @property
     def embedding_revision(self) -> str | None:
         return self._embedding_revision
+
+    @property
+    def extraction_provider(self) -> str | None:
+        return self._extraction_provider
+
+    @property
+    def extraction_model(self) -> str | None:
+        return self._extraction_model
 
     def close(self) -> None:
         self._db.close()
@@ -819,6 +863,151 @@ class Engram:
                     created_at=utc_now(),
                 )
         return embedded
+
+    def extract_candidates(
+        self,
+        tenant_id: str,
+        text: str,
+        *,
+        source_kind: EvidenceKind | str,
+        source_id: str,
+        max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    ) -> ExtractionPreview:
+        """Run extraction and validation without writing anything.
+
+        Useful for inspecting what a provider would store, and for wiring a
+        confirmation step in front of ingestion. Rejections are returned, not
+        raised: a single bad candidate should not hide the good ones.
+        """
+        tenant = self._tenant(tenant_id)
+        kind = self._evidence_kind(source_kind)
+        source = self._source_id(source_id)
+        body = self._ingest_text(text)
+        limit = self._candidate_limit(max_candidates)
+        results = self._extract_chunks(
+            tenant=tenant,
+            text=body,
+            kind=kind,
+            source_id=source,
+            max_candidates=limit,
+        )
+        _, provider, model = self._extraction_identity()
+        return ExtractionPreview(
+            tenant_id=tenant,
+            source_kind=kind,
+            source_id=source,
+            provider=provider,
+            model=model,
+            chunks=len(results),
+            candidates=tuple(candidate for result in results for candidate in result.accepted),
+            rejections=tuple(rejection for result in results for rejection in result.rejections),
+            chunk_errors=tuple(result.error for result in results if result.error is not None),
+        )
+
+    def ingest(
+        self,
+        tenant_id: str,
+        text: str,
+        *,
+        source_kind: EvidenceKind | str,
+        source_id: str,
+        max_candidates: int = DEFAULT_MAX_CANDIDATES,
+        trust: TrustLevel | None = None,
+        actor: str = "ingestion",
+    ) -> IngestionReport:
+        """Extract candidates from a document and store the ones that survive.
+
+        Every stored memory carries the quote that supports it and the offsets of
+        that quote in the chunk. Chunks that fail extraction are reported and do
+        not stop the rest of the document. Writes commit per memory, so a crash
+        leaves a prefix of the batch; retrying the same source is safe because
+        the idempotency keys are derived from the source and content.
+
+        Exact duplicate content in the tenant is skipped rather than merged. Two
+        memories that say the same thing are still two claims, and deciding they
+        are one is consolidation, which this layer does not do.
+        """
+        tenant = self._tenant(tenant_id)
+        kind = self._evidence_kind(source_kind)
+        source = self._source_id(source_id)
+        body = self._ingest_text(text)
+        limit = self._candidate_limit(max_candidates)
+        trust_value = self._trust(trust)
+        actor = self._actor(actor)
+        results = self._extract_chunks(
+            tenant=tenant,
+            text=body,
+            kind=kind,
+            source_id=source,
+            max_candidates=limit,
+        )
+        _, provider, model = self._extraction_identity()
+
+        accepted = [candidate for result in results for candidate in result.accepted]
+        existing = self._existing_active_ids(
+            tenant, [content_sha256(candidate.content) for candidate in accepted]
+        )
+        stored = 0
+        duplicates = 0
+        memory_ids: list[str] = []
+        seen: set[str] = set()
+        for result in results:
+            for candidate in result.accepted:
+                digest = content_sha256(candidate.content)
+                if digest in existing or digest in seen:
+                    duplicates += 1
+                    continue
+                seen.add(digest)
+                span = locate_quote(candidate.quote, result.chunk.text)
+                metadata = {
+                    **candidate.metadata,
+                    "extractor": provider,
+                    "extractor_model": model,
+                    "chunk_index": result.chunk.index,
+                    "chunk_start": result.chunk.start,
+                    "chunk_end": result.chunk.end,
+                }
+                if span is not None:
+                    metadata["span_start"], metadata["span_end"] = span
+                memory = self.remember(
+                    tenant,
+                    candidate.content,
+                    source=Source(
+                        kind=kind,
+                        id=result.source_id,
+                        quote=candidate.quote,
+                        trust=trust_value,
+                        metadata={
+                            "chunk_index": result.chunk.index,
+                            "span_start": metadata.get("span_start"),
+                            "span_end": metadata.get("span_end"),
+                        },
+                    ),
+                    kind=candidate.kind,
+                    tags=candidate.tags,
+                    metadata=metadata,
+                    confidence=candidate.confidence,
+                    idempotency_key=self._ingest_key(source, result.chunk.index, digest),
+                    actor=actor,
+                )
+                stored += 1
+                memory_ids.append(memory.id)
+
+        rejections = tuple(rejection for result in results for rejection in result.rejections)
+        return IngestionReport(
+            tenant_id=tenant,
+            source_kind=kind,
+            source_id=source,
+            provider=provider,
+            model=model,
+            chunks=len(results),
+            stored=stored,
+            duplicates=duplicates,
+            rejected=len(rejections),
+            memory_ids=tuple(memory_ids),
+            rejections=rejections,
+            chunk_errors=tuple(result.error for result in results if result.error is not None),
+        )
 
     def link(
         self,
@@ -1835,13 +2024,14 @@ class Engram:
             observed_at=source.observed_at.astimezone(UTC),
             metadata=source.metadata,
             created_at=now,
+            trust=source.effective_trust,
         )
         cursor = conn.execute(
             """
             INSERT OR IGNORE INTO evidence (
                 tenant_id, id, memory_id, kind, source_id, quote, quote_sha256,
-                observed_at, metadata, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                observed_at, metadata, created_at, trust
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 evidence.tenant_id,
@@ -1854,6 +2044,7 @@ class Engram:
                 to_db_timestamp(evidence.observed_at),
                 canonical_json(evidence.metadata),
                 to_db_timestamp(evidence.created_at),
+                evidence.trust,
             ),
         )
         return evidence if cursor.rowcount == 1 else None
@@ -2078,6 +2269,7 @@ class Engram:
             observed_at=from_db_timestamp(str(row["observed_at"])),
             metadata=cast(dict[str, Any], json.loads(str(row["metadata"]))),
             created_at=from_db_timestamp(str(row["created_at"])),
+            trust=cast(TrustLevel, str(row["trust"])),
         )
 
     def _version_from_row(self, row: sqlite3.Row) -> MemoryVersion:
@@ -2185,6 +2377,162 @@ class Engram:
         if not isinstance(value, Source):
             raise InvalidInputError("source must be an engram.Source")
         return value
+
+    # ------------------------------------------------------------------
+    # Extraction helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extractor_config(value: ExtractionProvider) -> tuple[str, str]:
+        try:
+            name = validate_provider_id(value.name)
+            model = validate_model_id(value.model)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise InvalidInputError(f"invalid extraction provider: {exc}") from exc
+        if not callable(getattr(value, "extract", None)):
+            raise InvalidInputError("extraction provider must define extract(request)")
+        return name, model
+
+    def _extraction_identity(self) -> tuple[ExtractionProvider, str, str]:
+        if (
+            self._extractor is None
+            or self._extraction_provider is None
+            or self._extraction_model is None
+        ):
+            raise InvalidStateError("no extraction provider is configured")
+        return self._extractor, self._extraction_provider, self._extraction_model
+
+    def _extract_chunks(
+        self,
+        *,
+        tenant: str,
+        text: str,
+        kind: EvidenceKind,
+        source_id: str,
+        max_candidates: int,
+    ) -> list[_ChunkExtraction]:
+        extractor, _, _ = self._extraction_identity()
+        chunks = chunk_text(text)
+        if len(chunks) > MAX_CHUNKS:
+            raise InvalidInputError(
+                f"document splits into {len(chunks)} chunks; the limit is {MAX_CHUNKS}"
+            )
+        results: list[_ChunkExtraction] = []
+        for chunk in chunks:
+            chunk_source = self._chunk_source_id(source_id, chunk.index)
+            request = ExtractionRequest(
+                tenant_id=tenant,
+                source_kind=kind,
+                source_id=chunk_source,
+                text=chunk.text,
+                chunk_index=chunk.index,
+                chunk_count=len(chunks),
+                max_candidates=max_candidates,
+            )
+            try:
+                raw = extractor.extract(request)
+                accepted, rejections = validate_candidates(
+                    raw,
+                    source_text=chunk.text,
+                    max_candidates=max_candidates,
+                )
+            except Exception as exc:  # provider boundary: record, do not guess
+                results.append(
+                    _ChunkExtraction(
+                        chunk=chunk,
+                        source_id=chunk_source,
+                        accepted=(),
+                        rejections=(),
+                        error=(
+                            f"chunk {chunk.index}: {type(exc).__name__}: {self._safe_error(exc)}"
+                        ),
+                    )
+                )
+                continue
+            results.append(
+                _ChunkExtraction(
+                    chunk=chunk,
+                    source_id=chunk_source,
+                    accepted=accepted,
+                    rejections=rejections,
+                    error=None,
+                )
+            )
+        return results
+
+    @staticmethod
+    def _safe_error(exc: Exception) -> str:
+        message = " ".join(str(exc).split())
+        return message[:300] or "no message"
+
+    @staticmethod
+    def _evidence_kind(value: EvidenceKind | str) -> EvidenceKind:
+        try:
+            return EvidenceKind(value)
+        except ValueError as exc:
+            raise InvalidInputError(f"unknown evidence kind: {value!r}") from exc
+
+    @staticmethod
+    def _source_id(value: str) -> str:
+        try:
+            return validate_source_id(value)
+        except ValueError as exc:
+            raise InvalidInputError(str(exc)) from exc
+
+    @staticmethod
+    def _ingest_text(value: str) -> str:
+        try:
+            return normalize_source_text(value)
+        except ValueError as exc:
+            raise InvalidInputError(str(exc)) from exc
+
+    @staticmethod
+    def _candidate_limit(value: int) -> int:
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or not 1 <= value <= MAX_EXTRACTION_CANDIDATES
+        ):
+            raise InvalidInputError(
+                f"max_candidates must be an integer between 1 and {MAX_EXTRACTION_CANDIDATES}"
+            )
+        return value
+
+    @staticmethod
+    def _trust(value: TrustLevel | None) -> TrustLevel | None:
+        if value is None:
+            return None
+        if value not in TRUST_LEVELS:
+            raise InvalidInputError("trust must be one of user, tool, web, document or unknown")
+        return value
+
+    @staticmethod
+    def _chunk_source_id(source_id: str, index: int) -> str:
+        suffix = f"#chunk-{index}"
+        if len(source_id) + len(suffix) <= 512:
+            return source_id + suffix
+        return f"{source_id[:480]}#{content_sha256(source_id)[:16]}-{index}"
+
+    @staticmethod
+    def _ingest_key(source_id: str, index: int, digest: str) -> str:
+        # Derived from the source and content, so a replay of the same document
+        # hits the existing memory instead of creating a second copy.
+        return f"ingest:{content_sha256(source_id)[:16]}:{index}:{digest[:16]}"
+
+    def _existing_active_ids(self, tenant: str, hashes: Sequence[str]) -> set[str]:
+        unique = sorted(set(hashes))
+        if not unique:
+            return set()
+        with self._db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT content_sha256 FROM memories
+                WHERE tenant_id = ? AND status = 'active'
+                  AND content_sha256 IN (SELECT value FROM json_each(?))
+                """,
+                (tenant, canonical_json(unique)),
+            ).fetchall()
+        return {str(row["content_sha256"]) for row in rows}
 
     @staticmethod
     def _embedder_config(value: EmbeddingProvider) -> tuple[str, str, str, int]:

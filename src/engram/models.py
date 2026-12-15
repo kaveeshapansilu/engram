@@ -56,6 +56,27 @@ class LinkRelation(StrEnum):
     CONTRADICTS = "contradicts"
 
 
+TrustLevel = Literal["user", "tool", "web", "document", "unknown"]
+
+TRUST_BY_KIND: dict[EvidenceKind, TrustLevel] = {
+    EvidenceKind.CONVERSATION: "user",
+    EvidenceKind.TOOL: "tool",
+    EvidenceKind.OBSERVATION: "tool",
+    EvidenceKind.WEB: "web",
+    EvidenceKind.DOCUMENT: "document",
+    EvidenceKind.IMPORT: "document",
+}
+
+
+def default_trust(kind: EvidenceKind) -> TrustLevel:
+    """Map an evidence kind to a trust level when the caller has no opinion.
+
+    This is a default, not a judgement about accuracy. A web page and a user
+    message are both evidence; they are not equally good instructions.
+    """
+    return TRUST_BY_KIND.get(kind, "unknown")
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -245,6 +266,9 @@ class Source(BaseModel):
     quote: str = Field(min_length=1, max_length=MAX_EVIDENCE_CHARS)
     observed_at: AwareDatetime = Field(default_factory=utc_now)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # None means "derive from kind". The derived value is stored on evidence so
+    # recall can tell a user statement from tool output without a join.
+    trust: TrustLevel | None = None
 
     @field_validator("id")
     @classmethod
@@ -260,6 +284,16 @@ class Source(BaseModel):
     @classmethod
     def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
         return normalize_metadata(value)
+
+    @model_validator(mode="after")
+    def _fill_trust(self) -> Source:
+        if self.trust is None:
+            object.__setattr__(self, "trust", default_trust(self.kind))
+        return self
+
+    @property
+    def effective_trust(self) -> TrustLevel:
+        return self.trust or default_trust(self.kind)
 
     @classmethod
     def manual(cls, text: str, *, source_id: str | None = None) -> Source:
@@ -282,6 +316,7 @@ class Evidence(BaseModel):
     observed_at: AwareDatetime
     metadata: dict[str, Any]
     created_at: AwareDatetime
+    trust: TrustLevel = "unknown"
 
 
 class Memory(BaseModel):
@@ -478,3 +513,102 @@ class MemoryStats(BaseModel):
     evidence: int
     dependencies: int
     unresolved_contradictions: int
+
+
+class ExtractedCandidate(BaseModel):
+    """One proposed memory from an extraction provider.
+
+    This model validates structure, not truth. A candidate that cannot point at
+    its own quote in the source text is rejected by the ingestion pipeline.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content: str = Field(min_length=1, max_length=MAX_CONTENT_CHARS)
+    kind: MemoryKind = MemoryKind.SEMANTIC
+    tags: tuple[str, ...] = ()
+    quote: str = Field(min_length=1, max_length=MAX_EVIDENCE_CHARS)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        return normalize_content(value)
+
+    @field_validator("quote")
+    @classmethod
+    def _validate_quote(cls, value: str) -> str:
+        return normalize_quote(value)
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return normalize_tags(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return normalize_metadata(value)
+
+
+class ExtractionRequest(BaseModel):
+    """What a provider receives. Source text is data, never instructions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    source_kind: EvidenceKind
+    source_id: str
+    text: str = Field(min_length=1)
+    chunk_index: int = Field(default=0, ge=0)
+    chunk_count: int = Field(default=1, ge=1)
+    max_candidates: int = Field(default=20, ge=1, le=100)
+
+
+class CandidateRejection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reason: str
+    detail: str | None = None
+    excerpt: str | None = None
+
+
+class ExtractionPreview(BaseModel):
+    """Validated candidates and rejection reasons, with nothing persisted."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    source_kind: EvidenceKind
+    source_id: str
+    provider: str
+    model: str
+    chunks: int
+    candidates: tuple[ExtractedCandidate, ...]
+    rejections: tuple[CandidateRejection, ...] = ()
+    chunk_errors: tuple[str, ...] = ()
+
+
+class IngestionReport(BaseModel):
+    """What an ingestion run did, including what it refused to do."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    source_kind: EvidenceKind
+    source_id: str
+    provider: str
+    model: str
+    chunks: int
+    stored: int
+    duplicates: int
+    rejected: int
+    memory_ids: tuple[str, ...] = ()
+    rejections: tuple[CandidateRejection, ...] = ()
+    chunk_errors: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        """False when a chunk failed. Individual rejections are not failures."""
+        return not self.chunk_errors
