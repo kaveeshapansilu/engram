@@ -142,6 +142,7 @@ def test_packing_counts_the_header_and_provenance_against_the_budget() -> None:
     assert package.tokens_used <= 34
     assert package.tokens_used == counter.count(package.text)
     assert package.token_budget == 36
+    assert package.reserved_tokens == 2
     assert package.exact_counting is True
     assert package.estimated_counting is False
 

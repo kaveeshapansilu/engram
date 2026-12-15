@@ -290,6 +290,7 @@ class ContextPackage(BaseModel):
     excluded: tuple[ContextExclusion, ...]
     tokens_used: int
     token_budget: int
+    reserved_tokens: int
     counter_name: str
     exact_counting: bool
     estimated_counting: bool
@@ -495,6 +496,7 @@ def pack_context(
         excluded=tuple(excluded),
         tokens_used=used,
         token_budget=policy.max_tokens,
+        reserved_tokens=policy.reserve_tokens,
         counter_name=counter.name,
         exact_counting=counter.exact,
         estimated_counting=not counter.exact,
