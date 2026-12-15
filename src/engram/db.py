@@ -207,6 +207,12 @@ class Database:
                 self._rollback()
                 raise
 
+    def ping(self) -> bool:
+        """One trivial query. Raises StorageError if the connection is unusable."""
+        with self.read() as conn:
+            row = conn.execute("SELECT 1").fetchone()
+            return row is not None and int(row[0]) == 1
+
     def close(self) -> None:
         with self._lock:
             try:

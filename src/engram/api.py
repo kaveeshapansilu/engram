@@ -9,10 +9,14 @@ FastAPI and uvicorn are optional dependencies. Importing this module without the
 ``server`` extra installed raises a clear error at app construction time.
 """
 
+import asyncio
 import hmac
 import json
+import math
 import os
-from collections.abc import AsyncIterator, Mapping
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -59,6 +63,64 @@ MAX_QUERY_CHARS = 10_000
 MAX_REQUEST_BYTES = 256_000
 MIN_TOKEN_CHARS = 16
 KNOWN_SCOPES = frozenset({"read", "write", "maintain", "forget"})
+RATE_LIMIT_KEYS = 10_000
+
+
+class ServerLimits(BaseModel):
+    """Process-local limits. Every value can be set from the environment."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_body_bytes: int = Field(default=MAX_REQUEST_BYTES, ge=1_024, le=16_000_000)
+    max_concurrent_requests: int = Field(default=32, ge=1, le=1_000)
+    rate_limit_per_minute: int = Field(default=600, ge=0, le=1_000_000)
+    rate_limit_burst: int = Field(default=60, ge=1, le=100_000)
+
+
+class InMemoryRateLimiter:
+    """A token bucket per principal, scoped to one process.
+
+    Multi-process deployments get one bucket per worker. That is a real limit,
+    documented in SECURITY.md, not something a dict pretends to solve.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_minute: int,
+        burst: int,
+        max_keys: int = RATE_LIMIT_KEYS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if per_minute < 0:
+            raise ValueError("per_minute must be non-negative")
+        if burst < 1:
+            raise ValueError("burst must be positive")
+        if max_keys < 1:
+            raise ValueError("max_keys must be positive")
+        self._rate = per_minute / 60.0
+        self._capacity = float(burst)
+        self._max_keys = max_keys
+        self._clock = clock
+        self._buckets: dict[str, tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def check(self, key: str) -> int:
+        """Return 0 when allowed, otherwise the seconds to wait."""
+        if self._rate <= 0:
+            return 0
+        with self._lock:
+            now = self._clock()
+            tokens, last = self._buckets.get(key, (self._capacity, now))
+            tokens = min(self._capacity, tokens + max(0.0, now - last) * self._rate)
+            if tokens >= 1.0:
+                self._buckets[key] = (tokens - 1.0, now)
+                return 0
+            if key not in self._buckets and len(self._buckets) >= self._max_keys:
+                oldest = next(iter(self._buckets))
+                del self._buckets[oldest]
+            self._buckets[key] = (tokens, now)
+            return max(1, math.ceil((1.0 - tokens) / self._rate))
 
 
 class Principal(BaseModel):
@@ -245,6 +307,15 @@ def _principal(
             detail="invalid bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    limiter: InMemoryRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is not None:
+        retry_after = limiter.check(f"{principal.tenant_id}:{principal.subject}")
+        if retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail="rate limit exceeded",
+                headers={"Retry-After": str(retry_after)},
+            )
     return principal
 
 
@@ -298,6 +369,22 @@ def _install_routes(app: FastAPI) -> None:
         from engram import __version__
 
         return {"status": "ok", "version": __version__}
+
+    @app.get("/readyz")
+    def readyz(request: Request) -> JSONResponse:
+        if getattr(request.app.state, "draining", False):
+            return JSONResponse(status_code=503, content={"status": "draining"})
+        instance: Engram | None = getattr(request.app.state, "engram", None)
+        if instance is None:
+            return JSONResponse(status_code=503, content={"status": "not ready"})
+        try:
+            ready = instance.ping()
+        except EngramError:
+            ready = False
+        return JSONResponse(
+            status_code=200 if ready else 503,
+            content={"status": "ready" if ready else "not ready"},
+        )
 
     @app.get("/v1/stats", response_model=MemoryStats)
     def stats(
@@ -538,14 +625,52 @@ def _declared_length(scope: Scope) -> int | None:
 
 
 async def _plain_response(
-    scope: Scope, receive: Receive, send: Send, status_code: int, detail: str
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    status_code: int,
+    detail: str,
+    headers: Mapping[str, str] | None = None,
 ) -> None:
-    response = JSONResponse(status_code=status_code, content={"detail": detail})
+    response = JSONResponse(
+        status_code=status_code, content={"detail": detail}, headers=dict(headers or {})
+    )
     await response(scope, receive, send)
 
 
-def _install_middleware(app: FastAPI) -> None:
-    app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_REQUEST_BYTES)
+class ConcurrencyLimitMiddleware:
+    """Reject new requests instead of queueing them without bound."""
+
+    def __init__(self, app: ASGIApp, *, max_concurrent: int = 32) -> None:
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be positive")
+        self.app = app
+        self._slots = asyncio.Semaphore(max_concurrent)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if self._slots.locked():
+            await _plain_response(
+                scope,
+                receive,
+                send,
+                503,
+                "server is at capacity",
+                headers={"Retry-After": "1"},
+            )
+            return
+        await self._slots.acquire()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self._slots.release()
+
+
+def _install_middleware(app: FastAPI, limits: ServerLimits) -> None:
+    app.add_middleware(BodyLimitMiddleware, max_bytes=limits.max_body_bytes)
+    app.add_middleware(ConcurrencyLimitMiddleware, max_concurrent=limits.max_concurrent_requests)
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: Any) -> Any:
@@ -555,24 +680,62 @@ def _install_middleware(app: FastAPI) -> None:
         return response
 
 
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if not low <= value <= high:
+        raise RuntimeError(f"{name} must be between {low} and {high}")
+    return value
+
+
+def _limits_from_env() -> ServerLimits:
+    try:
+        return ServerLimits(
+            max_body_bytes=_env_int("ENGRAM_MAX_BODY_BYTES", MAX_REQUEST_BYTES, 1_024, 16_000_000),
+            max_concurrent_requests=_env_int("ENGRAM_MAX_CONCURRENT_REQUESTS", 32, 1, 1_000),
+            rate_limit_per_minute=_env_int("ENGRAM_RATE_LIMIT_PER_MINUTE", 600, 0, 1_000_000),
+            rate_limit_burst=_env_int("ENGRAM_RATE_LIMIT_BURST", 60, 1, 100_000),
+        )
+    except ValueError as exc:  # pragma: no cover - _env_int already checks ranges
+        raise RuntimeError(f"invalid server limits: {exc}") from exc
+
+
+def _configure(app: FastAPI, limits: ServerLimits) -> None:
+    app.state.limits = limits
+    app.state.rate_limiter = InMemoryRateLimiter(
+        per_minute=limits.rate_limit_per_minute,
+        burst=limits.rate_limit_burst,
+    )
+    _install_middleware(app, limits)
+    _install_error_handlers(app)
+    _install_routes(app)
+
+
 def create_app(
     engram: Engram,
     authenticator: StaticTokenAuthenticator,
     *,
     title: str = "Engram API",
+    limits: ServerLimits | None = None,
 ) -> FastAPI:
     if not isinstance(engram, Engram):
         raise TypeError("engram must be an Engram instance")
     if not isinstance(authenticator, StaticTokenAuthenticator):
         raise TypeError("authenticator must be a StaticTokenAuthenticator")
+    resolved = limits if limits is not None else ServerLimits()
+    if not isinstance(resolved, ServerLimits):
+        raise TypeError("limits must be a ServerLimits instance")
     from engram import __version__
 
     app = FastAPI(title=title, version=__version__)
     app.state.engram = engram
     app.state.authenticator = authenticator
-    _install_middleware(app)
-    _install_error_handlers(app)
-    _install_routes(app)
+    _configure(app, resolved)
     return app
 
 
@@ -588,17 +751,20 @@ def create_app_from_env() -> FastAPI:
     if not auth_file:
         raise RuntimeError("ENGRAM_AUTH_FILE is required")
     authenticator = StaticTokenAuthenticator.from_file(Path(auth_file))
+    limits = _limits_from_env()
     from engram import __version__
 
     @asynccontextmanager
     async def lifespan(application: Any) -> AsyncIterator[None]:
         with Engram(db_path) as engram:
             application.state.engram = engram
-            yield
+            application.state.draining = False
+            try:
+                yield
+            finally:
+                application.state.draining = True
 
     app = FastAPI(title="Engram API", version=__version__, lifespan=lifespan)
     app.state.authenticator = authenticator
-    _install_middleware(app)
-    _install_error_handlers(app)
-    _install_routes(app)
+    _configure(app, limits)
     return app

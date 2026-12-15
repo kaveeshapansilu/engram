@@ -7,8 +7,17 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from engram.api import Principal, StaticTokenAuthenticator, create_app
+from engram.api import (
+    ConcurrencyLimitMiddleware,
+    InMemoryRateLimiter,
+    Principal,
+    ServerLimits,
+    StaticTokenAuthenticator,
+    _limits_from_env,
+    create_app,
+)
 from engram.engine import Engram
 
 TENANT_A = "tenant-a"
@@ -355,3 +364,126 @@ def test_middleware_ignores_non_http_scopes() -> None:
 
     asyncio.run(BodyLimitMiddleware(app)(_scope(kind="lifespan"), receive, send))
     assert sent == [{"type": "lifespan.startup.complete"}]
+
+
+def test_readyz_reports_a_working_engine(client: TestClient) -> None:
+    response = client.get("/readyz")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
+def test_readyz_fails_when_the_engine_is_missing(client: TestClient) -> None:
+    client.app.state.engram = None
+
+    response = client.get("/readyz")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not ready"}
+
+
+def test_readyz_reports_draining(client: TestClient) -> None:
+    client.app.state.draining = True
+
+    response = client.get("/readyz")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "draining"}
+
+
+def test_server_limits_are_bounded() -> None:
+    with pytest.raises(ValidationError):
+        ServerLimits(max_body_bytes=1)
+    with pytest.raises(ValidationError):
+        ServerLimits(max_concurrent_requests=0)
+    with pytest.raises(ValidationError):
+        ServerLimits(rate_limit_burst=0)
+
+
+def test_limits_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENGRAM_MAX_BODY_BYTES", "4096")
+    monkeypatch.setenv("ENGRAM_MAX_CONCURRENT_REQUESTS", "3")
+    monkeypatch.setenv("ENGRAM_RATE_LIMIT_PER_MINUTE", "0")
+    monkeypatch.setenv("ENGRAM_RATE_LIMIT_BURST", "5")
+
+    limits = _limits_from_env()
+
+    assert limits.max_body_bytes == 4096
+    assert limits.max_concurrent_requests == 3
+    assert limits.rate_limit_per_minute == 0
+    assert limits.rate_limit_burst == 5
+
+
+def test_bad_limit_environment_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENGRAM_MAX_BODY_BYTES", "plenty")
+
+    with pytest.raises(RuntimeError, match="integer"):
+        _limits_from_env()
+
+
+def test_a_principal_is_rate_limited(engram: Engram) -> None:
+    authenticator = StaticTokenAuthenticator(
+        {TOKEN_A: Principal(subject="alice", tenant_id=TENANT_A, scopes=frozenset({"read"}))}
+    )
+    app = create_app(
+        engram,
+        authenticator,
+        limits=ServerLimits(rate_limit_per_minute=1, rate_limit_burst=1),
+    )
+
+    with TestClient(app) as limited:
+        first = limited.get("/v1/stats", headers=_headers(TOKEN_A))
+        second = limited.get("/v1/stats", headers=_headers(TOKEN_A))
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert int(second.headers["retry-after"]) >= 1
+    assert second.json()["detail"] == "rate limit exceeded"
+
+
+def test_the_rate_limiter_refills_tokens() -> None:
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    limiter = InMemoryRateLimiter(per_minute=60, burst=1, clock=clock)
+
+    assert limiter.check("alice") == 0
+    assert limiter.check("alice") >= 1
+    now = 1.0
+    assert limiter.check("alice") == 0
+
+
+def test_concurrency_saturation_returns_503_not_a_queue() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def app(scope: dict, receive: Any, send: Any) -> None:
+        started.set()
+        await release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = ConcurrencyLimitMiddleware(app, max_concurrent=1)
+    statuses: list[int] = []
+
+    async def one() -> None:
+        async def receive() -> dict:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        await middleware(_scope(), receive, send)
+
+    async def scenario() -> None:
+        first = asyncio.create_task(one())
+        await started.wait()
+        await one()
+        release.set()
+        await first
+
+    asyncio.run(scenario())
+    assert statuses == [503, 200]

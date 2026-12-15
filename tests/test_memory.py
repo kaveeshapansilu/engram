@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,7 @@ from engram import (
     MemoryStatus,
     NotFoundError,
     Source,
+    StorageError,
 )
 
 
@@ -431,3 +433,15 @@ def test_opening_a_newer_schema_fails_loudly(tmp_path, source: Callable[..., Sou
 
     with pytest.raises(StorageError, match="newer"):
         Engram(path)
+
+
+def test_ping_reports_a_usable_connection(engram: Engram) -> None:
+    assert engram.ping() is True
+
+
+def test_ping_raises_after_the_engine_is_closed(tmp_path: Path) -> None:
+    instance = Engram(tmp_path / "closed.db")
+    instance.close()
+
+    with pytest.raises(StorageError):
+        instance.ping()

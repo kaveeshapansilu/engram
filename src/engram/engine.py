@@ -290,6 +290,10 @@ class Engram:
     def reasoning_model(self) -> str | None:
         return self._reasoning_model
 
+    def ping(self) -> bool:
+        """Check that the database connection still answers a query."""
+        return self._db.ping()
+
     def close(self) -> None:
         self._db.close()
 
