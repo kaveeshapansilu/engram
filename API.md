@@ -19,7 +19,7 @@ have measured otherwise.
 ## Install
 
 ```bash
-pip install "engram-py==0.3.0a1"  # not published yet
+pip install "engram-local==0.3.0a2"  # not published yet
 ```
 
 Until the package is published, install from a checkout with `uv sync`. Extras:

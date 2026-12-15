@@ -3,10 +3,22 @@
 All notable changes are recorded here. The format follows Keep a Changelog and
 the project uses semantic versioning once there is a stable public API.
 
+## 0.3.0a2 - 2026-12-15
+
+Distribution rename. No engine changes.
+
+### Changed
+
+- The distribution is `engram-local`, matching the accepted PyPI trusted
+  publisher. The import package, CLI, MCP entry point, environment variables and
+  repository name are unchanged.
+- Version bumped for the second private alpha package.
+
 ## 0.3.0a1 - 2026-12-15
 
 Alpha release candidate. Hardening, production essentials, evaluation and
-packaging. The package and container image are not published.
+packaging. The package and container image were published as private alpha
+artifacts.
 
 ### Added
 

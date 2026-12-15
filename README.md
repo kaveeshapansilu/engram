@@ -20,8 +20,9 @@ This is an alpha release candidate, not a finished product. The core engine work
 and is covered by tests. Anything not listed here is not implemented yet. See
 [ROADMAP.md](ROADMAP.md) for the honest version and
 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for what still blocks a publishable
-release. The distribution is named `engram-py`, which is available on PyPI, but
-nothing has been published yet. The import package remains `engram`.
+release. The distribution is named `engram-local`, with a pending PyPI trusted
+publisher accepted, but nothing has been published yet. The import package
+remains `engram`.
 
 Working now:
 

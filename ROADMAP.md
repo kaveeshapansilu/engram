@@ -308,16 +308,16 @@ run for this candidate.
 
 ## M9: Alpha release candidate (prepared, not publishable)
 
-- Version `0.3.0a1`, a changelog, public API docs, deployment and security docs,
+- Version `0.3.0a2`, a changelog, public API docs, deployment and security docs,
   dependency attribution and a release checklist
 - Build-only release workflow with wheel and sdist checks, no publishing
 - Clean-install tests for the base wheel, the extras and the sdist
 
 Acceptance: the candidate can be built, installed and exercised from an artifact.
 
-Blockers: the distribution is `engram-py` and the name was available on PyPI at
-review time, but it is not claimed or published; the local real-model evaluation
-is small; and there was no external security review. See `RELEASE_CHECKLIST.md`.
+Blockers: the distribution is `engram-local` with an accepted pending PyPI trusted
+publisher, but it is not published; the local real-model evaluation is small; and
+there was no external security review. See `RELEASE_CHECKLIST.md`.
 The repository stays private and nothing was published.
 
 ## Not planned

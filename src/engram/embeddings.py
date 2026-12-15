@@ -106,7 +106,7 @@ class CallableEmbeddingProvider:
 class SentenceTransformerEmbeddingProvider:
     """Optional local semantic embeddings through sentence-transformers.
 
-    The dependency is intentionally optional. Install ``engram-py[semantic]``
+    The dependency is intentionally optional. Install ``engram-local[semantic]``
     and pass a model name. Downloads are off by default: set ``allow_download=True``
     once, then keep it false in offline or production environments.
 
@@ -139,7 +139,7 @@ class SentenceTransformerEmbeddingProvider:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
             raise EmbeddingError(
-                "sentence-transformers is not installed; install engram-py[semantic]"
+                "sentence-transformers is not installed; install engram-local[semantic]"
             ) from exc
         try:
             self._model = SentenceTransformer(

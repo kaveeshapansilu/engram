@@ -1,6 +1,6 @@
 # Release checklist
 
-Alpha release candidate: `0.3.0a1`. Nothing here publishes a package, image or
+Alpha release candidate: `0.3.0a2`. Nothing here publishes a package, image or
 GitHub release. The maintainer owns those steps.
 
 ## Verdict
@@ -12,10 +12,10 @@ finished release.
 
 ## Blockers
 
-1. **Publishing is a manual step.** The distribution is now `engram-py`; a PyPI
-   JSON lookup returned 404 on 2026-12-15, so the name is available but not
-   reserved. The maintainer must claim it and publish. The import package, CLI,
-   MCP entry point and environment variables are unchanged.
+1. **Publishing is a manual step.** The distribution is `engram-local`, and a
+   pending PyPI trusted publisher has been accepted for it. The project is still
+   unpublished. The import package, CLI, MCP entry point and environment
+   variables are unchanged. Public PyPI stays off until explicitly authorized.
 2. **Real-model evaluation is thin.** A bounded local run exists: extraction,
    reasoning and context were measured against `mistral:latest` through Ollama.
    That is one small model on a small fixture. No hosted model, no embedding
@@ -42,7 +42,7 @@ finished release.
 The release workflow is manual and runs against an existing annotated tag:
 
 ```bash
-gh workflow run release.yml -f version=0.3.0a1
+gh workflow run release.yml -f version=0.3.0a2
 ```
 
 It builds the wheel, sdist and `SHA256SUMS`, pushes
@@ -50,7 +50,7 @@ It builds the wheel, sdist and `SHA256SUMS`, pushes
 updates the GitHub pre-release. PyPI publishing is off by default.
 
 Before passing `-f publish_pypi=true`, add a pending trusted publisher on PyPI
-for project `engram-py`, owner `kaveeshapansilu`, repository `engram`, workflow
+for project `engram-local`, owner `kaveeshapansilu`, repository `engram`, workflow
 `release.yml` and environment `pypi`. The publish job uses OIDC; no API token is
 stored in the repository.
 
@@ -92,8 +92,8 @@ uv run python benchmarks/model_eval.py --model mistral:latest   # opt-in, needs 
 - [ ] `pip-audit` has no known vulnerabilities in installed dependencies
 - [ ] License and third-party review is current (`THIRD_PARTY.md`)
 - [ ] README quickstarts still run
-- [ ] Distribution name is available or owned by the maintainer (`engram-py` is
-      available, not yet claimed)
+- [ ] Distribution name is available or owned by the maintainer (`engram-local`
+      has an accepted pending trusted publisher, not a published project)
 - [ ] Version in `src/engram/__init__.py` matches the tag
 - [ ] `CHANGELOG.md` has the release date and known limitations
 
