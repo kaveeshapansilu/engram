@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "engram-memory"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Local-first memory infrastructure for AI agents."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -44,6 +44,9 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.8",
 ]
+
+[tool.hatch.version]
+path = "src/engram/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/engram"]
