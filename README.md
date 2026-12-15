@@ -240,7 +240,10 @@ results = engram.recall(
 `min_term_coverage` uses exact query tokens, `require_lexical_support` rejects
 semantic-only hits, and the semantic floors apply only when a semantic score
 exists. `recall_with_diagnostics()` reports `relevance_filtered` so an empty
-result is distinguishable from an empty database.
+result is distinguishable from an empty database. The policy is not free: in the
+repository's labeled fixture it removes every tuning no-answer false positive and
+one of two eval false positives, at the cost of some paraphrase and synonym hits.
+That is why it is opt in and why the defaults do nothing.
 
 ## Extraction and ingestion
 

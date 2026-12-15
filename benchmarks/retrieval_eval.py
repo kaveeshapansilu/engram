@@ -31,6 +31,7 @@ from engram import (
     HashingEmbeddingProvider,
     Memory,
     MemoryKind,
+    RelevancePolicy,
     SentenceTransformerEmbeddingProvider,
     Source,
     __version__,
@@ -281,6 +282,143 @@ def _queries() -> list[EvalQuery]:
     ]
 
 
+@dataclass(frozen=True)
+class NoAnswerQuery:
+    key: str
+    split: str
+    query: str
+    note: str = ""
+
+
+# Fixed before the eval split was run. The policy only sees exact query tokens,
+# so it has no way to reward a result that merely shares a stem or a synonym.
+NO_ANSWER_POLICY = RelevancePolicy(
+    min_term_coverage=0.5,
+    require_lexical_support=True,
+)
+
+
+def _no_answer_queries() -> list[NoAnswerQuery]:
+    """Queries with no correct memory in the fixture.
+
+    The tuning split was used to pick the policy. The eval split is reported as
+    is, including the case the policy does not fix: ``grafana dashboard alert
+    thresholds`` still matches a memory that mentions two of its four tokens.
+    """
+
+    return [
+        NoAnswerQuery(
+            "no-answer-k8s",
+            "tuning",
+            "kubernetes rollback runbook",
+            note="One of three tokens appears; the corpus has no rollback runbook.",
+        ),
+        NoAnswerQuery(
+            "no-answer-stripe",
+            "tuning",
+            "stripe webhook signature rotation",
+            note="Two tokens appear in unrelated memories.",
+        ),
+        NoAnswerQuery(
+            "no-answer-grafana",
+            "eval",
+            "grafana dashboard alert thresholds",
+            note="Half the tokens appear. A coverage floor of 0.5 keeps this one.",
+        ),
+        NoAnswerQuery(
+            "no-answer-oncall",
+            "eval",
+            "on-call pager escalation policy Tokyo",
+            note="The rotation memory is related but does not answer the question.",
+        ),
+    ]
+
+
+def _evaluate_no_answer_policy(
+    engram: Engram,
+    retrieval: RetrievalStrategy,
+    ids: dict[str, Memory],
+    *,
+    k: int,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for query in _no_answer_queries():
+        baseline = engram.recall(
+            "tenant-a",
+            query.query,
+            limit=k,
+            retrieval=retrieval,
+            track_access=False,
+        )
+        filtered = engram.recall(
+            "tenant-a",
+            query.query,
+            limit=k,
+            retrieval=retrieval,
+            track_access=False,
+            relevance=NO_ANSWER_POLICY,
+        )
+        rows.append(
+            {
+                "key": query.key,
+                "split": query.split,
+                "query": query.query,
+                "returned": len(baseline),
+                "returned_with_policy": len(filtered),
+            }
+        )
+    splits: dict[str, dict[str, float | int]] = {}
+    for split in ("tuning", "eval"):
+        selected = [row for row in rows if row["split"] == split]
+        splits[split] = {
+            "queries": len(selected),
+            "false_positives": sum(1 for row in selected if int(row["returned"]) > 0),
+            "false_positives_with_policy": sum(
+                1 for row in selected if int(row["returned_with_policy"]) > 0
+            ),
+        }
+
+    answerable = [query for query in _queries() if query.relevant]
+    hits_before = 0
+    hits_after = 0
+    lost: list[str] = []
+    for query in answerable:
+        relevant = {ids[key].id for key in query.relevant}
+        baseline = engram.recall(
+            "tenant-a",
+            query.query,
+            limit=k,
+            retrieval=retrieval,
+            track_access=False,
+        )
+        filtered = engram.recall(
+            "tenant-a",
+            query.query,
+            limit=k,
+            retrieval=retrieval,
+            track_access=False,
+            relevance=NO_ANSWER_POLICY,
+        )
+        before = any(result.memory.id in relevant for result in baseline)
+        after = any(result.memory.id in relevant for result in filtered)
+        hits_before += int(before)
+        hits_after += int(after)
+        if before and not after:
+            lost.append(query.key)
+
+    return {
+        "policy": NO_ANSWER_POLICY.model_dump(),
+        "splits": splits,
+        "answerable": {
+            "queries": len(answerable),
+            "hits_without_policy": hits_before,
+            "hits_with_policy": hits_after,
+            "lost": lost,
+        },
+        "rows": rows,
+    }
+
+
 def _insert(engram: Engram, memories: Iterable[EvalMemory]) -> dict[str, Memory]:
     inserted: dict[str, Memory] = {}
     for item in memories:
@@ -503,7 +641,11 @@ def _run_database(
             for mode in modes:
                 engram.recall("tenant-a", "warmup", limit=1, retrieval=mode, track_access=False)
             warmup_seconds = time.perf_counter() - warmup_started
-            modes_report = {mode: _evaluate(engram, mode, _queries(), ids, k=k) for mode in modes}
+            modes_report = {}
+            for mode in modes:
+                evaluation = _evaluate(engram, mode, _queries(), ids, k=k)
+                evaluation["no_answer_policy"] = _evaluate_no_answer_policy(engram, mode, ids, k=k)
+                modes_report[mode] = evaluation
         finally:
             engram.close()
         storage = _storage(database)
@@ -545,6 +687,7 @@ def run(
             "providers": list(providers),
             "allow_download": allow_download,
             "queries": len(_queries()),
+            "no_answer_queries": len(_no_answer_queries()),
             "memories": len(_memories()),
         },
         "results": {},
@@ -592,6 +735,18 @@ def _print_report(report: dict[str, Any]) -> None:
                 f"no-answer FP {quality['no_answer_false_positives']}, "
                 f"p50 {latency['p50_ms']:.3f} ms, p95 {latency['p95_ms']:.3f} ms, "
                 f"p99 {latency['p99_ms']:.3f} ms"
+            )
+            policy = result["no_answer_policy"]
+            tuning = policy["splits"]["tuning"]
+            evaluation = policy["splits"]["eval"]
+            answerable = policy["answerable"]
+            print(
+                f"    relevance policy: tuning FP {tuning['false_positives']}/"
+                f"{tuning['queries']} -> {tuning['false_positives_with_policy']}, "
+                f"eval FP {evaluation['false_positives']}/"
+                f"{evaluation['queries']} -> {evaluation['false_positives_with_policy']}, "
+                f"answerable hits {answerable['hits_without_policy']}/"
+                f"{answerable['queries']} -> {answerable['hits_with_policy']}"
             )
 
 
