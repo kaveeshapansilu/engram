@@ -6,19 +6,16 @@ GitHub release. The maintainer owns those steps.
 ## Verdict
 
 Not ready to publish. The code and artifacts are in good shape for an alpha
-candidate, but the distribution name collides with an existing PyPI project, the
-real-model evidence is one small local run, and no external security review has
-been completed. See "Blockers" below. Do not tag this as a finished release.
+candidate, but the real-model evidence is one small local run and no external
+security review has been completed. See "Blockers" below. Do not tag this as a
+finished release.
 
 ## Blockers
 
-1. **PyPI name collision.** `engram-memory` already exists on PyPI (another
-   project, 0.4.1 and 0.5.0b1 at review time). Publishing this project under that
-   name would fail or, worse, publish to someone else's project if the maintainer
-   had access. Pick a new distribution name and update `pyproject.toml`, the
-   install docs and the release workflow before publishing. `engram-local` and
-   `engram-memory-engine` returned 404 at review time; that is not a reservation.
-   The import package can stay `engram` regardless of the distribution name.
+1. **Publishing is a manual step.** The distribution is now `engram-py`; a PyPI
+   JSON lookup returned 404 on 2026-12-15, so the name is available but not
+   reserved. The maintainer must claim it and publish. The import package, CLI,
+   MCP entry point and environment variables are unchanged.
 2. **Real-model evaluation is thin.** A bounded local run exists: extraction,
    reasoning and context were measured against `mistral:latest` through Ollama.
    That is one small model on a small fixture. No hosted model, no embedding
@@ -78,7 +75,8 @@ uv run python benchmarks/model_eval.py --model mistral:latest   # opt-in, needs 
 - [ ] `pip-audit` has no known vulnerabilities in installed dependencies
 - [ ] License and third-party review is current (`THIRD_PARTY.md`)
 - [ ] README quickstarts still run
-- [ ] Distribution name is available or owned by the maintainer
+- [ ] Distribution name is available or owned by the maintainer (`engram-py` is
+      available, not yet claimed)
 - [ ] Version in `src/engram/__init__.py` matches the tag
 - [ ] `CHANGELOG.md` has the release date and known limitations
 

@@ -115,8 +115,9 @@ The foundation engine, M1 hybrid retrieval, M2 evidence-backed extraction and
 ingestion, M3 temporal and reasoning layers, M4 maintenance, M5 context packing,
 M6 interfaces (CLI, HTTP service, MCP server, examples, container), M6.1 adapter
 hardening, M7 production essentials and M8 evaluation are implemented and tested.
-M9 packaging is prepared but not publishable: the `engram-memory` distribution
-name is taken on PyPI, no real-model evaluation was run, and there was no
-external security review. Nothing is published. A dashboard is not implemented.
+M9 packaging is prepared but not publishable: the `engram-py` distribution name
+is available on PyPI but not claimed or published, the real-model evaluation is
+one small local run, and there was no external security review. Nothing is
+published. A dashboard is not implemented.
 The vector scan is exact and intentionally unindexed. Check `ROADMAP.md` before
 starting work and update this file only when the invariants change.

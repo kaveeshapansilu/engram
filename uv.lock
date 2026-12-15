@@ -382,7 +382,7 @@ nvtx = [
 ]
 
 [[package]]
-name = "engram-memory"
+name = "engram-py"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },

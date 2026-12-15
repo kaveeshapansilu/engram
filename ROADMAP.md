@@ -315,9 +315,10 @@ run for this candidate.
 
 Acceptance: the candidate can be built, installed and exercised from an artifact.
 
-Blockers: the `engram-memory` distribution name is already taken on PyPI, no
-real-model evaluation was run, and there was no external security review. See
-`RELEASE_CHECKLIST.md`. The repository stays private and nothing was published.
+Blockers: the distribution is `engram-py` and the name was available on PyPI at
+review time, but it is not claimed or published; the local real-model evaluation
+is small; and there was no external security review. See `RELEASE_CHECKLIST.md`.
+The repository stays private and nothing was published.
 
 ## Not planned
 

@@ -16,7 +16,7 @@ packaging. The package and container image are not published.
 - `provider` and `revision` columns on `memory_embeddings` (schema version 3), so
   two providers using the same model name cannot share vectors
 - `SentenceTransformerEmbeddingProvider` behind the optional
-  `engram-memory[semantic]` extra, with downloads disabled by default
+  `engram-py[semantic]` extra, with downloads disabled by default
 - `retrieval="semantic"` for vector-only recall, useful for honest evaluation
   rather than for production defaults
 - A labeled retrieval-quality evaluation in `benchmarks/retrieval_eval.py`
@@ -97,6 +97,8 @@ packaging. The package and container image are not published.
 
 ### Changed
 
+- The distribution is `engram-py`. The import package stays `engram`, and the
+  CLI, MCP entry point and `ENGRAM_*` environment variables are unchanged.
 - `revise()` probes and embeds outside the write transaction, then applies a
   version-checked update with bounded retries. A pinned `expected_version`
   conflict is still raised, not retried.

@@ -625,7 +625,7 @@ def test_sentence_transformer_provider_reports_a_missing_extra(
     from engram import SentenceTransformerEmbeddingProvider
 
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
-    with pytest.raises(EmbeddingError, match=r"engram-memory\[semantic\]"):
+    with pytest.raises(EmbeddingError, match=r"engram-py\[semantic\]"):
         SentenceTransformerEmbeddingProvider("fake/mini")
 
 

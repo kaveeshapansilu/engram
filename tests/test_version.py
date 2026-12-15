@@ -6,4 +6,4 @@ import engram
 
 
 def test_version_matches_installed_metadata() -> None:
-    assert version("engram-memory") == engram.__version__
+    assert version("engram-py") == engram.__version__
