@@ -10,6 +10,7 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import os
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -311,7 +312,20 @@ class Engram:
         if target_path.is_dir():
             raise InvalidInputError(f"backup destination is a directory: {target_path}")
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target = sqlite3.connect(str(target_path))
+        # Create the file ourselves so it is private from the first byte and
+        # O_EXCL closes the race between the exists check and SQLite's connect.
+        try:
+            descriptor = os.open(target_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+        except FileExistsError as exc:
+            raise InvalidInputError(f"backup destination already exists: {target_path}") from exc
+        except OSError as exc:
+            raise StorageError(f"could not create backup destination: {exc}") from exc
+        try:
+            target = sqlite3.connect(str(target_path))
+        except sqlite3.Error as exc:
+            target_path.unlink(missing_ok=True)
+            raise StorageError(f"could not open backup destination: {exc}") from exc
         try:
             with self._db.read() as conn:
                 conn.backup(target)

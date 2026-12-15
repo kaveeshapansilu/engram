@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,6 +40,13 @@ def test_backup_does_not_overwrite_an_existing_file(engram: Engram, tmp_path: Pa
         engram.backup(destination)
 
     assert destination.read_text() == "do not lose me"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_backup_file_is_not_world_readable(engram: Engram, tmp_path: Path) -> None:
+    destination = engram.backup(tmp_path / "private.db")
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
 
 
 def test_backup_refuses_the_live_database(engram: Engram, tmp_path: Path) -> None:
