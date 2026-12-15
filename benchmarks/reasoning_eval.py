@@ -358,6 +358,9 @@ def _office_ids(engram: Engram, **kwargs: Any) -> list[str]:
 def _temporal_report(engram: Engram, ids: dict[str, Memory]) -> dict[str, Any]:
     current = _office_ids(engram)
     historical = _office_ids(engram, as_of=_at(2025), include_inactive=True)
+    diagnostics = engram.recall_with_diagnostics(
+        "eval", "office", as_of=_at(2025), include_inactive=True
+    ).diagnostics
     return {
         "current_ids": current,
         "current_forbidden_old": ids["office-old"].id in current,
@@ -366,9 +369,7 @@ def _temporal_report(engram: Engram, ids: dict[str, Memory]) -> dict[str, Any]:
         "as_of_2025_old_only": historical == [ids["office-old"].id],
         "old_versions": len(engram.history("eval", ids["office-old"].id)),
         "diagnostics": {
-            "as_of": engram.recall_with_diagnostics(
-                "eval", "office", as_of=_at(2025), include_inactive=True
-            ).diagnostics.as_of,
+            "as_of": diagnostics.as_of.isoformat() if diagnostics.as_of else None,
         },
     }
 
