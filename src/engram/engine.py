@@ -251,14 +251,18 @@ class Engram:
         importance: float = 0.5,
         confidence: float = 1.0,
         occurred_at: datetime | None = None,
+        valid_from: datetime | None = None,
+        valid_to: datetime | None = None,
         expires_at: datetime | None = None,
         idempotency_key: str | None = None,
         actor: str = "api",
     ) -> Memory:
         """Store one memory with at least one piece of evidence.
 
-        Reusing an ``idempotency_key`` with the same content returns the original
-        memory. Reusing it with different content raises ``IdempotencyConflictError``.
+        ``occurred_at`` is when the fact happened. ``valid_from`` and ``valid_to``
+        are the interval in which the claim is true. A missing ``valid_to`` means
+        the interval is open, not that it was invented. Reusing an
+        ``idempotency_key`` with the same content returns the original memory.
         """
         tenant = self._tenant(tenant_id)
         text = self._content(content)
@@ -271,6 +275,9 @@ class Engram:
         actor = self._actor(actor)
         observed = self._aware(occurred_at, "occurred_at") if occurred_at else None
         occurrence = observed or source.observed_at.astimezone(UTC)
+        starts = self._aware(valid_from, "valid_from") if valid_from else occurrence
+        ends = self._aware(valid_to, "valid_to") if valid_to else None
+        self._validate_validity(starts, ends)
         expiry = self._aware(expires_at, "expires_at") if expires_at else None
         key = self._idempotency_key(idempotency_key)
         digest = content_sha256(text)
@@ -306,6 +313,8 @@ class Engram:
             importance=importance,
             confidence=confidence,
             occurred_at=occurrence,
+            valid_from=starts,
+            valid_to=ends,
             expires_at=expiry,
             idempotency_key=key,
             now=now,
@@ -499,6 +508,17 @@ class Engram:
                     if patch.expires_at is not None
                     else None
                 )
+            new_valid_from = current.valid_from
+            if "valid_from" in fields:
+                if patch.valid_from is None:
+                    raise InvalidInputError("valid_from cannot be None")
+                new_valid_from = self._aware(patch.valid_from, "valid_from")
+            new_valid_to = current.valid_to
+            if "valid_to" in fields:
+                new_valid_to = (
+                    self._aware(patch.valid_to, "valid_to") if patch.valid_to is not None else None
+                )
+            self._validate_validity(new_valid_from, new_valid_to)
 
             changed: list[str] = []
             if new_content != current.content:
@@ -515,6 +535,10 @@ class Engram:
                 changed.append("confidence")
             if new_expiry != current.expires_at:
                 changed.append("expires_at")
+            if new_valid_from != current.valid_from:
+                changed.append("valid_from")
+            if new_valid_to != current.valid_to:
+                changed.append("valid_to")
 
             if not changed:
                 if source is not None:
@@ -548,6 +572,8 @@ class Engram:
                     "importance": new_importance,
                     "confidence": new_confidence,
                     "expires_at": new_expiry,
+                    "valid_from": new_valid_from,
+                    "valid_to": new_valid_to,
                     "version": current.version + 1,
                     "updated_at": now,
                 }
@@ -557,7 +583,7 @@ class Engram:
                 UPDATE memories
                 SET kind = ?, content = ?, content_sha256 = ?, tags = ?, tags_text = ?,
                     metadata = ?, importance = ?, confidence = ?, version = ?,
-                    updated_at = ?, expires_at = ?
+                    updated_at = ?, expires_at = ?, valid_from = ?, valid_to = ?
                 WHERE tenant_id = ? AND id = ? AND version = ?
                 """,
                 (
@@ -572,6 +598,8 @@ class Engram:
                     revised.version,
                     to_db_timestamp(revised.updated_at),
                     to_db_timestamp(revised.expires_at) if revised.expires_at else None,
+                    to_db_timestamp(revised.valid_from),
+                    to_db_timestamp(revised.valid_to) if revised.valid_to else None,
                     tenant,
                     memory_id,
                     observed_version,
@@ -1053,7 +1081,9 @@ class Engram:
             left, right = from_id, to_id
             if link_relation is LinkRelation.CONTRADICTS:
                 left, right = sorted((from_id, to_id))
-            elif self._would_cycle(conn, tenant, from_id, to_id):
+            elif link_relation is LinkRelation.DEPENDS_ON and self._would_cycle(
+                conn, tenant, from_id, to_id
+            ):
                 raise CycleError(f"linking {from_id!r} to {to_id!r} would create a cycle")
 
             cursor = conn.execute(
@@ -1167,30 +1197,16 @@ class Engram:
             if winner.status is not MemoryStatus.ACTIVE or loser.status is not MemoryStatus.ACTIVE:
                 raise InvalidStateError("both sides must be active to resolve a contradiction")
 
-            retired = self._retire_memory(
+            retired, invalidated = self._apply_supersession(
                 conn,
                 tenant=tenant,
-                memory_id=loser_id,
-                status=MemoryStatus.SUPERSEDED,
+                winner_id=winner_id,
+                loser_id=loser_id,
                 reason=reason,
                 actor=actor,
                 now=now,
-            )
-            if retired is None:
-                raise ConflictError("the losing memory changed during resolution")
-            invalidated = self._cascade_invalidate(
-                conn,
-                tenant=tenant,
-                source_id=loser_id,
-                reason=f"contradiction resolved in favor of {winner_id}",
-                actor=actor,
-                now=now,
-                include_source=False,
                 cascade=cascade,
             )
-            retired_row = self._fetch_memory_row(conn, tenant, loser_id)
-            if retired_row is None:
-                raise ConflictError("the losing memory disappeared during resolution")
             self._audit(
                 conn,
                 tenant=tenant,
@@ -1207,7 +1223,79 @@ class Engram:
             )
             return Resolution(
                 winner=winner,
-                loser=self._memory_from_row(retired_row),
+                loser=retired,
+                invalidated_ids=(loser_id, *invalidated),
+            )
+
+    def supersede(
+        self,
+        tenant_id: str,
+        winner_id: str,
+        loser_id: str,
+        *,
+        reason: str = "superseded",
+        actor: str = "api",
+        cascade: bool = True,
+    ) -> Resolution:
+        """Replace one memory with another while keeping both in history.
+
+        This is the explicit form of a truth-maintenance decision. It refuses to
+        let an older claim replace a newer one: the winner's validity must start
+        at or after the loser's. Ambiguous cases belong in a reasoning proposal,
+        not in a write that silently picks a side.
+        """
+        tenant = self._tenant(tenant_id)
+        winner_id = self._memory_id(winner_id)
+        loser_id = self._memory_id(loser_id)
+        reason = self._reason(reason)
+        actor = self._actor(actor)
+        if not isinstance(cascade, bool):
+            raise InvalidInputError("cascade must be a boolean")
+        if winner_id == loser_id:
+            raise InvalidInputError("a memory cannot supersede itself")
+
+        now = utc_now()
+        with self._db.write() as conn:
+            winner_row = self._fetch_memory_row(conn, tenant, winner_id)
+            loser_row = self._fetch_memory_row(conn, tenant, loser_id)
+            if winner_row is None or loser_row is None:
+                raise NotFoundError("one side of the supersession no longer exists")
+            winner = self._memory_from_row(winner_row)
+            loser = self._memory_from_row(loser_row)
+            if winner.status is not MemoryStatus.ACTIVE or loser.status is not MemoryStatus.ACTIVE:
+                raise InvalidStateError("both sides must be active to supersede")
+            if winner.valid_from < loser.valid_from:
+                raise InvalidStateError(
+                    "the winning memory starts earlier than the memory it would replace"
+                )
+
+            retired, invalidated = self._apply_supersession(
+                conn,
+                tenant=tenant,
+                winner_id=winner_id,
+                loser_id=loser_id,
+                reason=reason,
+                actor=actor,
+                now=now,
+                cascade=cascade,
+            )
+            self._audit(
+                conn,
+                tenant=tenant,
+                action="memory.superseded",
+                memory_id=winner_id,
+                actor=actor,
+                detail={
+                    "winner_id": winner_id,
+                    "loser_id": loser_id,
+                    "reason": reason,
+                    "invalidated": invalidated,
+                },
+                created_at=now,
+            )
+            return Resolution(
+                winner=winner,
+                loser=retired,
                 invalidated_ids=(loser_id, *invalidated),
             )
 
@@ -1238,6 +1326,8 @@ class Engram:
         relevance: RelevancePolicy | None = None,
         include_inactive: bool = False,
         include_expired: bool = False,
+        as_of: datetime | None = None,
+        exclude_conflicted: bool = False,
         since: datetime | None = None,
         until: datetime | None = None,
         track_access: bool = True,
@@ -1250,6 +1340,9 @@ class Engram:
 
         ``relevance`` is an opt-in policy for queries that may have no answer. It
         filters the ranked candidates and reports the count in diagnostics.
+        ``as_of`` filters on the validity interval at that instant. It asks what
+        was true in the world, not what the store believed then; use
+        ``include_inactive=True`` to see retired memories that still cover it.
         """
         response = self.recall_with_diagnostics(
             tenant_id,
@@ -1263,6 +1356,8 @@ class Engram:
             relevance=relevance,
             include_inactive=include_inactive,
             include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=exclude_conflicted,
             since=since,
             until=until,
             track_access=track_access,
@@ -1284,6 +1379,8 @@ class Engram:
         relevance: RelevancePolicy | None = None,
         include_inactive: bool = False,
         include_expired: bool = False,
+        as_of: datetime | None = None,
+        exclude_conflicted: bool = False,
         since: datetime | None = None,
         until: datetime | None = None,
         track_access: bool = True,
@@ -1310,9 +1407,12 @@ class Engram:
             raise InvalidInputError("include_inactive must be a boolean")
         if not isinstance(include_expired, bool):
             raise InvalidInputError("include_expired must be a boolean")
+        if not isinstance(exclude_conflicted, bool):
+            raise InvalidInputError("exclude_conflicted must be a boolean")
         if not isinstance(track_access, bool):
             raise InvalidInputError("track_access must be a boolean")
         min_similarity = self._similarity(min_similarity)
+        as_of_dt = self._aware(as_of, "as_of") if as_of else None
         since_dt = self._aware(since, "since") if since else None
         until_dt = self._aware(until, "until") if until else None
         if since_dt is not None and until_dt is not None and since_dt > until_dt:
@@ -1351,8 +1451,34 @@ class Engram:
         semantic_candidates = 0
         invalid_vectors = 0
         stale_vectors: int | None = None
+        validity_filtered: int | None = None
+        conflict_filtered = 0
 
         with self._db.read() as conn:
+            if as_of_dt is not None:
+                validity_filtered = self._count_outside_validity(
+                    conn,
+                    tenant=tenant,
+                    kinds=kind_values,
+                    tags=tag_values,
+                    include_inactive=include_inactive,
+                    include_expired=include_expired,
+                    as_of=as_of_dt,
+                    now=now,
+                )
+            if exclude_conflicted:
+                conflict_filtered = self._count_conflicted(
+                    conn,
+                    tenant=tenant,
+                    kinds=kind_values,
+                    tags=tag_values,
+                    include_inactive=include_inactive,
+                    include_expired=include_expired,
+                    as_of=as_of_dt,
+                    since=since_dt,
+                    until=until_dt,
+                    now=now,
+                )
             lexical = (
                 self._lexical_candidates(
                     conn,
@@ -1364,6 +1490,8 @@ class Engram:
                     tags=tag_values,
                     include_inactive=include_inactive,
                     include_expired=include_expired,
+                    as_of=as_of_dt,
+                    exclude_conflicted=exclude_conflicted,
                     since=since_dt,
                     until=until_dt,
                     now=now,
@@ -1382,6 +1510,8 @@ class Engram:
                     tags=tag_values,
                     include_inactive=include_inactive,
                     include_expired=include_expired,
+                    as_of=as_of_dt,
+                    exclude_conflicted=exclude_conflicted,
                     since=since_dt,
                     until=until_dt,
                     now=now,
@@ -1395,6 +1525,8 @@ class Engram:
                         tags=tag_values,
                         include_inactive=include_inactive,
                         include_expired=include_expired,
+                        as_of=as_of_dt,
+                        exclude_conflicted=exclude_conflicted,
                         since=since_dt,
                         until=until_dt,
                         now=now,
@@ -1464,6 +1596,12 @@ class Engram:
             invalid_vectors=invalid_vectors,
             relevance_filtered=relevance_filtered,
             relevance_policy=policy if policy is not None and policy.active else None,
+            as_of=as_of_dt,
+            validity_filtered=validity_filtered,
+            conflict_filtered=conflict_filtered,
+            history_included=any(
+                candidate.memory.status is not MemoryStatus.ACTIVE for candidate in candidates
+            ),
             degraded=degraded,
             degradation_reason=degradation_reason,
         )
@@ -1684,9 +1822,12 @@ class Engram:
         tags: tuple[str, ...],
         include_inactive: bool,
         include_expired: bool,
+        as_of: datetime | None,
+        exclude_conflicted: bool,
         since: datetime | None,
         until: datetime | None,
         now: datetime,
+        apply_validity: bool = True,
     ) -> tuple[list[str], list[Any]]:
         clauses = ["m.tenant_id = ?"]
         params: list[Any] = [tenant]
@@ -1710,7 +1851,107 @@ class Engram:
         if until is not None:
             clauses.append("m.occurred_at <= ?")
             params.append(to_db_timestamp(until))
+        if apply_validity:
+            instant = to_db_timestamp(as_of or now)
+            clauses.append("m.valid_from <= ?")
+            clauses.append("(m.valid_to IS NULL OR m.valid_to > ?)")
+            params.extend([instant, instant])
+        if exclude_conflicted:
+            clauses.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM memory_links AS l
+                    JOIN memories AS other
+                      ON other.tenant_id = l.tenant_id
+                     AND other.id = CASE WHEN l.from_id = m.id THEN l.to_id ELSE l.from_id END
+                    WHERE l.tenant_id = m.tenant_id
+                      AND l.relation = 'contradicts'
+                      AND (l.from_id = m.id OR l.to_id = m.id)
+                      AND other.status = 'active'
+                )
+                """
+            )
         return clauses, params
+
+    def _count_outside_validity(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        kinds: tuple[MemoryKind, ...] | None,
+        tags: tuple[str, ...],
+        include_inactive: bool,
+        include_expired: bool,
+        as_of: datetime,
+        now: datetime,
+    ) -> int:
+        clauses, params = self._recall_filters(
+            tenant=tenant,
+            kinds=kinds,
+            tags=tags,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=False,
+            since=None,
+            until=None,
+            now=now,
+            apply_validity=False,
+        )
+        instant = to_db_timestamp(as_of)
+        clauses.append("(m.valid_from > ? OR (m.valid_to IS NOT NULL AND m.valid_to <= ?))")
+        params.extend([instant, instant])
+        row = conn.execute(
+            f"SELECT COUNT(*) AS count FROM memories AS m WHERE {' AND '.join(clauses)}",  # noqa: S608
+            params,
+        ).fetchone()
+        return int(row["count"])
+
+    def _count_conflicted(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        kinds: tuple[MemoryKind, ...] | None,
+        tags: tuple[str, ...],
+        include_inactive: bool,
+        include_expired: bool,
+        as_of: datetime | None,
+        since: datetime | None,
+        until: datetime | None,
+        now: datetime,
+    ) -> int:
+        clauses, params = self._recall_filters(
+            tenant=tenant,
+            kinds=kinds,
+            tags=tags,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=False,
+            since=since,
+            until=until,
+            now=now,
+        )
+        clauses.append(
+            """
+            EXISTS (
+                SELECT 1 FROM memory_links AS l
+                JOIN memories AS other
+                  ON other.tenant_id = l.tenant_id
+                 AND other.id = CASE WHEN l.from_id = m.id THEN l.to_id ELSE l.from_id END
+                WHERE l.tenant_id = m.tenant_id
+                  AND l.relation = 'contradicts'
+                  AND (l.from_id = m.id OR l.to_id = m.id)
+                  AND other.status = 'active'
+            )
+            """
+        )
+        row = conn.execute(
+            f"SELECT COUNT(*) AS count FROM memories AS m WHERE {' AND '.join(clauses)}",  # noqa: S608
+            params,
+        ).fetchone()
+        return int(row["count"])
 
     def _lexical_candidates(
         self,
@@ -1724,6 +1965,8 @@ class Engram:
         tags: tuple[str, ...],
         include_inactive: bool,
         include_expired: bool,
+        as_of: datetime | None,
+        exclude_conflicted: bool,
         since: datetime | None,
         until: datetime | None,
         now: datetime,
@@ -1734,6 +1977,8 @@ class Engram:
             tags=tags,
             include_inactive=include_inactive,
             include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=exclude_conflicted,
             since=since,
             until=until,
             now=now,
@@ -1778,6 +2023,8 @@ class Engram:
         tags: tuple[str, ...],
         include_inactive: bool,
         include_expired: bool,
+        as_of: datetime | None,
+        exclude_conflicted: bool,
         since: datetime | None,
         until: datetime | None,
         now: datetime,
@@ -1795,6 +2042,8 @@ class Engram:
             tags=tags,
             include_inactive=include_inactive,
             include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=exclude_conflicted,
             since=since,
             until=until,
             now=now,
@@ -1974,6 +2223,8 @@ class Engram:
         tags: tuple[str, ...],
         include_inactive: bool,
         include_expired: bool,
+        as_of: datetime | None,
+        exclude_conflicted: bool,
         since: datetime | None,
         until: datetime | None,
         now: datetime,
@@ -1991,6 +2242,8 @@ class Engram:
             tags=tags,
             include_inactive=include_inactive,
             include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=exclude_conflicted,
             since=since,
             until=until,
             now=now,
@@ -2316,9 +2569,9 @@ class Engram:
             """
             INSERT INTO memory_versions (
                 tenant_id, memory_id, version, kind, content, tags, metadata,
-                status, importance, confidence, occurred_at, expires_at, actor,
-                reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, importance, confidence, occurred_at, expires_at,
+                valid_from, valid_to, superseded_by, actor, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 memory.tenant_id,
@@ -2333,6 +2586,9 @@ class Engram:
                 memory.confidence,
                 to_db_timestamp(memory.occurred_at),
                 to_db_timestamp(memory.expires_at) if memory.expires_at else None,
+                to_db_timestamp(memory.valid_from),
+                to_db_timestamp(memory.valid_to) if memory.valid_to else None,
+                memory.superseded_by,
                 actor,
                 reason,
                 to_db_timestamp(created_at),
@@ -2423,6 +2679,7 @@ class Engram:
         reason: str,
         actor: str,
         now: datetime,
+        superseded_by: str | None = None,
     ) -> Memory | None:
         row = self._fetch_memory_row(conn, tenant, memory_id)
         if row is None:
@@ -2437,13 +2694,14 @@ class Engram:
                 "updated_at": now,
                 "invalidated_at": now,
                 "invalidation_reason": reason,
+                "superseded_by": superseded_by,
             }
         )
         conn.execute(
             """
             UPDATE memories
             SET status = ?, version = ?, updated_at = ?, invalidated_at = ?,
-                invalidation_reason = ?
+                invalidation_reason = ?, superseded_by = ?
             WHERE tenant_id = ? AND id = ?
             """,
             (
@@ -2452,12 +2710,57 @@ class Engram:
                 to_db_timestamp(retired.updated_at),
                 to_db_timestamp(now),
                 reason,
+                superseded_by,
                 tenant,
                 memory_id,
             ),
         )
         self._insert_version(conn, retired, actor=actor, reason=reason, created_at=now)
         return retired
+
+    def _apply_supersession(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        winner_id: str,
+        loser_id: str,
+        reason: str,
+        actor: str,
+        now: datetime,
+        cascade: bool,
+    ) -> tuple[Memory, list[str]]:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO memory_links
+                (tenant_id, from_id, to_id, relation, created_by, created_at)
+            VALUES (?, ?, ?, 'supersedes', ?, ?)
+            """,
+            (tenant, winner_id, loser_id, actor, to_db_timestamp(now)),
+        )
+        retired = self._retire_memory(
+            conn,
+            tenant=tenant,
+            memory_id=loser_id,
+            status=MemoryStatus.SUPERSEDED,
+            reason=reason,
+            actor=actor,
+            now=now,
+            superseded_by=winner_id,
+        )
+        if retired is None:
+            raise ConflictError("the losing memory changed during supersession")
+        invalidated = self._cascade_invalidate(
+            conn,
+            tenant=tenant,
+            source_id=loser_id,
+            reason=f"superseded by {winner_id}",
+            actor=actor,
+            now=now,
+            include_source=False,
+            cascade=cascade,
+        )
+        return retired, invalidated
 
     def _cascade_invalidate(
         self,
@@ -2502,11 +2805,14 @@ class Engram:
             confidence=float(row["confidence"]),
             version=int(row["version"]),
             occurred_at=from_db_timestamp(str(row["occurred_at"])),
+            valid_from=from_db_timestamp(str(row["valid_from"])),
+            valid_to=self._optional_timestamp(row["valid_to"]),
             created_at=from_db_timestamp(str(row["created_at"])),
             updated_at=from_db_timestamp(str(row["updated_at"])),
             expires_at=self._optional_timestamp(row["expires_at"]),
             invalidated_at=self._optional_timestamp(row["invalidated_at"]),
             invalidation_reason=cast(str | None, row["invalidation_reason"]),
+            superseded_by=cast(str | None, row["superseded_by"]),
             last_accessed_at=self._optional_timestamp(row["last_accessed_at"]),
             access_count=int(row["access_count"]),
             idempotency_key=cast(str | None, row["idempotency_key"]),
@@ -2540,6 +2846,9 @@ class Engram:
             confidence=float(row["confidence"]),
             occurred_at=from_db_timestamp(str(row["occurred_at"])),
             expires_at=self._optional_timestamp(row["expires_at"]),
+            valid_from=from_db_timestamp(str(row["valid_from"])),
+            valid_to=self._optional_timestamp(row["valid_to"]),
+            superseded_by=cast(str | None, row["superseded_by"]),
             actor=str(row["actor"]),
             reason=str(row["reason"]),
             created_at=from_db_timestamp(str(row["created_at"])),
@@ -2870,6 +3179,8 @@ class Engram:
         importance: float,
         confidence: float,
         occurred_at: datetime,
+        valid_from: datetime,
+        valid_to: datetime | None,
         expires_at: datetime | None,
         idempotency_key: str | None,
         now: datetime,
@@ -2886,6 +3197,8 @@ class Engram:
             confidence=confidence,
             version=1,
             occurred_at=occurred_at,
+            valid_from=valid_from,
+            valid_to=valid_to,
             created_at=now,
             updated_at=now,
             expires_at=expires_at,
@@ -2909,10 +3222,11 @@ class Engram:
             INSERT INTO memories (
                 tenant_id, id, kind, content, content_sha256, tags, tags_text,
                 metadata, status, importance, confidence, version, occurred_at,
-                created_at, updated_at, expires_at, invalidated_at,
-                invalidation_reason, last_accessed_at, access_count, idempotency_key
+                valid_from, valid_to, created_at, updated_at, expires_at,
+                invalidated_at, invalidation_reason, superseded_by,
+                last_accessed_at, access_count, idempotency_key
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -2929,9 +3243,12 @@ class Engram:
                 memory.confidence,
                 memory.version,
                 to_db_timestamp(memory.occurred_at),
+                to_db_timestamp(memory.valid_from),
+                to_db_timestamp(memory.valid_to) if memory.valid_to else None,
                 to_db_timestamp(memory.created_at),
                 to_db_timestamp(memory.updated_at),
                 to_db_timestamp(memory.expires_at) if memory.expires_at else None,
+                None,
                 None,
                 None,
                 None,
@@ -3076,6 +3393,8 @@ class Engram:
             importance=0.5,
             confidence=write.candidate.confidence,
             occurred_at=write.source.observed_at.astimezone(UTC),
+            valid_from=write.source.observed_at.astimezone(UTC),
+            valid_to=None,
             expires_at=None,
             idempotency_key=write.idempotency_key,
             now=now,
@@ -3141,6 +3460,11 @@ class Engram:
         if value.tzinfo is None or value.utcoffset() is None:
             raise InvalidInputError(f"{name} must include a timezone")
         return value.astimezone(UTC)
+
+    @staticmethod
+    def _validate_validity(starts: datetime, ends: datetime | None) -> None:
+        if ends is not None and ends <= starts:
+            raise InvalidInputError("valid_to must be after valid_from")
 
     @staticmethod
     def _kind(value: MemoryKind | str) -> MemoryKind:

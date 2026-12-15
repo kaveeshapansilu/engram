@@ -54,6 +54,8 @@ class EvidenceKind(StrEnum):
 class LinkRelation(StrEnum):
     DEPENDS_ON = "depends_on"
     CONTRADICTS = "contradicts"
+    SUPERSEDES = "supersedes"
+    SUPPORTS = "supports"
 
 
 TrustLevel = Literal["user", "tool", "web", "document", "unknown"]
@@ -333,11 +335,14 @@ class Memory(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     version: int = Field(ge=1)
     occurred_at: AwareDatetime
+    valid_from: AwareDatetime
     created_at: AwareDatetime
     updated_at: AwareDatetime
     expires_at: AwareDatetime | None = None
+    valid_to: AwareDatetime | None = None
     invalidated_at: AwareDatetime | None = None
     invalidation_reason: str | None = None
+    superseded_by: str | None = None
     last_accessed_at: AwareDatetime | None = None
     access_count: int = Field(ge=0)
     idempotency_key: str | None = None
@@ -362,6 +367,12 @@ class Memory(BaseModel):
     def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
         return normalize_metadata(value)
 
+    @model_validator(mode="after")
+    def _check_validity(self) -> Memory:
+        if self.valid_to is not None and self.valid_to <= self.valid_from:
+            raise ValueError("valid_to must be after valid_from")
+        return self
+
 
 class MemoryPatch(BaseModel):
     """Fields to change on a revision. Omitted fields are left alone.
@@ -379,6 +390,8 @@ class MemoryPatch(BaseModel):
     importance: float | None = Field(default=None, ge=0.0, le=1.0)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     expires_at: AwareDatetime | None = None
+    valid_from: AwareDatetime | None = None
+    valid_to: AwareDatetime | None = None
 
     @field_validator("content")
     @classmethod
@@ -399,9 +412,17 @@ class MemoryPatch(BaseModel):
     def _require_a_change(self) -> MemoryPatch:
         if not self.model_fields_set:
             raise ValueError("patch must contain at least one field")
-        for name in self.model_fields_set - {"expires_at"}:
+        for name in self.model_fields_set - {"expires_at", "valid_to"}:
             if getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be None")
+        if (
+            "valid_from" in self.model_fields_set
+            and "valid_to" in self.model_fields_set
+            and self.valid_to is not None
+            and self.valid_from is not None
+            and self.valid_to <= self.valid_from
+        ):
+            raise ValueError("valid_to must be after valid_from")
         return self
 
 
@@ -420,6 +441,9 @@ class MemoryVersion(BaseModel):
     confidence: float
     occurred_at: AwareDatetime
     expires_at: AwareDatetime | None
+    valid_from: AwareDatetime
+    valid_to: AwareDatetime | None = None
+    superseded_by: str | None = None
     actor: str
     reason: str
     created_at: AwareDatetime
@@ -512,6 +536,10 @@ class RecallDiagnostics(BaseModel):
     invalid_vectors: int = 0
     relevance_filtered: int = 0
     relevance_policy: RelevancePolicy | None = None
+    as_of: AwareDatetime | None = None
+    validity_filtered: int | None = None
+    conflict_filtered: int = 0
+    history_included: bool = False
     degraded: bool = False
     degradation_reason: str | None = None
 
