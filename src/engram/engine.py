@@ -832,6 +832,13 @@ class Engram:
             if row is None:
                 raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
             memory = self._memory_from_row(row)
+            deleted_summaries = self._delete_derived_summaries(
+                conn,
+                tenant=tenant,
+                memory_id=memory_id,
+                actor=actor,
+                now=now,
+            )
             invalidated = self._cascade_invalidate(
                 conn,
                 tenant=tenant,
@@ -853,6 +860,7 @@ class Engram:
                     "reason": reason,
                     "content_sha256": content_sha256(memory.content),
                     "invalidated_dependents": invalidated,
+                    "derived_summaries": deleted_summaries,
                 },
                 created_at=now,
             )
@@ -2712,6 +2720,13 @@ class Engram:
                     or set(memory.tags) & tags
                 ):
                     raise InvalidStateError("a protected memory cannot be forgotten")
+                deleted_summaries = self._delete_derived_summaries(
+                    conn,
+                    tenant=tenant,
+                    memory_id=memory_id,
+                    actor=actor,
+                    now=now,
+                )
                 invalidated.extend(
                     self._cascade_invalidate(
                         conn,
@@ -2721,6 +2736,23 @@ class Engram:
                         actor=actor,
                         now=now,
                     )
+                )
+                # The proposal audit keeps ids, not content. Record the same
+                # hash a direct forget() leaves behind so deletion remains
+                # provable after the row and its evidence are gone.
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="memory.forgotten",
+                    memory_id=memory_id,
+                    actor=actor,
+                    detail={
+                        "reason": "maintenance hard delete",
+                        "content_sha256": content_sha256(memory.content),
+                        "proposal_id": proposal.id,
+                        "derived_summaries": deleted_summaries,
+                    },
+                    created_at=now,
                 )
                 conn.execute(
                     "DELETE FROM memories WHERE tenant_id = ? AND id = ?", (tenant, memory_id)
@@ -5155,6 +5187,73 @@ class Engram:
             cascade=cascade,
         )
         return retired, invalidated
+
+    def _delete_derived_summaries(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        memory_id: str,
+        actor: str,
+        now: datetime,
+    ) -> list[str]:
+        """Hard-delete summaries that copied a memory that is being forgotten.
+
+        A summary stores verbatim evidence quotes. Invalidating it would leave
+        the source text on disk and still visible through ``explain`` or an
+        inactive recall, so deletion takes the derived copy with it. The loop
+        covers a chain of summaries, which the generator does not create but a
+        direct caller can.
+        """
+        deleted: list[str] = []
+        pending = [memory_id]
+        seen = {memory_id}
+        while pending:
+            current = pending.pop()
+            rows = conn.execute(
+                """
+                SELECT DISTINCT m.id, m.content
+                FROM memories AS m
+                JOIN memory_links AS l
+                  ON l.tenant_id = m.tenant_id AND l.from_id = m.id
+                WHERE l.tenant_id = ? AND l.to_id = ? AND l.relation = 'depends_on'
+                  AND json_extract(m.metadata, '$.derived') = 'summary'
+                """,
+                (tenant, current),
+            ).fetchall()
+            for row in rows:
+                summary_id = str(row["id"])
+                if summary_id in seen:
+                    continue
+                seen.add(summary_id)
+                self._cascade_invalidate(
+                    conn,
+                    tenant=tenant,
+                    source_id=summary_id,
+                    reason=f"derived summary of {current} was deleted",
+                    actor=actor,
+                    now=now,
+                )
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="memory.forgotten",
+                    memory_id=summary_id,
+                    actor=actor,
+                    detail={
+                        "reason": "derived summary of a forgotten memory",
+                        "content_sha256": content_sha256(str(row["content"])),
+                        "derived_from": current,
+                    },
+                    created_at=now,
+                )
+                conn.execute(
+                    "DELETE FROM memories WHERE tenant_id = ? AND id = ?",
+                    (tenant, summary_id),
+                )
+                deleted.append(summary_id)
+                pending.append(summary_id)
+        return deleted
 
     def _cascade_invalidate(
         self,

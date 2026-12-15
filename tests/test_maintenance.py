@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
@@ -312,6 +313,37 @@ def test_summary_keeps_quotes_and_is_marked_unverified(
     assert {memory.id for memory in explanation.depends_on} == set(proposal.memory_ids)
 
 
+def test_forgetting_a_source_removes_the_derived_summary(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    for index in range(3):
+        engram.remember(
+            "tenant-a",
+            f"Deploy step {index}",
+            source=source(f"deploy quote {index}", source_id=f"runbook-{index}"),
+            tags=("deploy",),
+        )
+    report = engram.generate_maintenance_proposals(
+        "tenant-a", policy=RetentionPolicy(allow_summaries=True)
+    )
+    application = engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+    assert application.created_id is not None
+    summary_id = application.created_id
+    source_id = report.proposals[0].memory_ids[0]
+
+    engram.forget("tenant-a", source_id, reason="source withdrawn")
+
+    with pytest.raises(NotFoundError):
+        engram.get("tenant-a", summary_id)
+    forgotten = [
+        event
+        for event in engram.audit("tenant-a")
+        if event.action == "memory.forgotten" and event.memory_id == source_id
+    ]
+    assert len(forgotten) == 1
+    assert summary_id in forgotten[0].detail["derived_summaries"]
+
+
 def test_summaries_are_not_summarized_again(engram: Engram, source: Callable[..., Source]) -> None:
     for index in range(3):
         engram.remember(
@@ -467,3 +499,30 @@ def test_maintenance_respects_tenant_isolation(
         engram.get_maintenance_proposal("tenant-b", proposal.id)
     with pytest.raises(NotFoundError):
         engram.apply_maintenance_proposal("tenant-b", proposal.id)
+
+
+def test_maintenance_hard_delete_leaves_a_content_hash_in_the_audit(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The retired vendor key ends in 4242",
+        source=source("vendor key ends 4242"),
+        importance=0.2,
+    )
+    engram.invalidate("tenant-a", memory.id, reason="archived")
+    report = engram.generate_maintenance_proposals(
+        "tenant-a",
+        policy=RetentionPolicy(allow_hard_delete=True, forget_after_days=0),
+    )
+
+    engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    forgotten = [
+        event
+        for event in engram.audit("tenant-a")
+        if event.action == "memory.forgotten" and event.memory_id == memory.id
+    ]
+    assert len(forgotten) == 1
+    assert forgotten[0].detail["content_sha256"]
+    assert "4242" not in json.dumps(forgotten[0].detail)
