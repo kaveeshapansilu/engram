@@ -68,7 +68,7 @@ and the benchmark reports the tail latency rather than hiding it.
 Not done, and not claimed: approximate indexes, calibrated relevance thresholds,
 supersession of outdated facts, and evaluation on LoCoMo or LongMemEval.
 
-## M2: Extraction and ingestion
+## M2: Extraction and ingestion (done)
 
 - LLM provider interface with structured outputs and timeouts.
 - Candidate extraction that produces content, kind, tags and per-candidate
@@ -80,8 +80,21 @@ supersession of outdated facts, and evaluation on LoCoMo or LongMemEval.
 - Trust levels on sources so retrieval can distinguish user statements from
   tool output or web content.
 
+Landed: `ExtractionProvider`, `CallableExtractionProvider`,
+`SentenceExtractionProvider`, `ExtractedCandidate`, `ExtractionRequest`,
+`extract_candidates()`, `ingest()`, `IngestionReport`, chunking with offsets,
+quote-existence and support checks, reserved-metadata rejection, per-tenant
+content deduplication, chunk-scoped idempotency keys, and `trust` on evidence
+(schema version 4).
+
 Acceptance: extraction failures are visible, partial batches cannot silently
 drop facts, and prompt injection test cases cannot bypass the evidence check.
+
+Not done, and not claimed: a hosted LLM client, prompt templates, a supervised
+extraction-quality benchmark, cross-document entity resolution, and trust-based
+recall filtering. Extraction quality is covered by deterministic tests and an
+offline sentence baseline, not by a model evaluation.
+
 
 ## M3: Consolidation and forgetting
 

@@ -5,7 +5,7 @@ the project uses semantic versioning once there is a stable public API.
 
 ## Unreleased
 
-Retrieval hardening. The package is not published.
+Retrieval hardening and evidence-backed extraction. The package is not published.
 
 ### Added
 
@@ -19,6 +19,16 @@ Retrieval hardening. The package is not published.
 - `retrieval="semantic"` for vector-only recall, useful for honest evaluation
   rather than for production defaults
 - A labeled retrieval-quality evaluation in `benchmarks/retrieval_eval.py`
+- `ExtractionProvider`, `CallableExtractionProvider` and a deterministic
+  `SentenceExtractionProvider`
+- `ExtractedCandidate`, `ExtractionRequest`, `ExtractionPreview` and
+  `IngestionReport`
+- `extract_candidates()` for validated, non-persisted extraction output
+- `ingest()` with deterministic chunking, quote spans, chunk-scoped idempotency
+  keys and per-tenant exact-duplicate skipping
+- Quote-existence, content-support and reserved-metadata checks before any write
+- `trust` on evidence (schema version 4), derived from the source kind and
+  overridable at ingestion
 
 ### Changed
 

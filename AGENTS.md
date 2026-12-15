@@ -97,7 +97,8 @@ accounts or external services on the project's behalf.
 
 ## Current state
 
-The foundation engine and M1 hybrid retrieval are implemented and tested.
-Extraction, consolidation, a server, MCP and a dashboard are not. The vector scan
-is exact and intentionally unindexed. Check `ROADMAP.md` before starting work and
-update this file only when the invariants change.
+The foundation engine, M1 hybrid retrieval and M2 evidence-backed extraction and
+ingestion are implemented and tested. Consolidation, a server, MCP and a
+dashboard are not. The vector scan is exact and intentionally unindexed. Check
+`ROADMAP.md` before starting work and update this file only when the invariants
+change.

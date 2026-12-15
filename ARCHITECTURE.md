@@ -207,6 +207,63 @@ record; `recall()` returns only results and skips the extra stale-vector count.
 results for a vector-only request would be a lie.
 
 
+## Extraction and ingestion
+
+`ingest()` is the only path that turns a document into many memories. It is
+deliberately separate from `remember()`, because the invariants that matter are
+different: `remember()` trusts the caller to supply content and a quote,
+`ingest()` trusts nothing.
+
+The pipeline:
+
+1. Validate tenant, source id, evidence kind, trust and size, then normalize the
+   text with NFC.
+2. Chunk on paragraph boundaries, then sentences, then whitespace. Chunks carry
+   their offsets, and chunking is deterministic, so the same document produces the
+   same chunk ids on every run.
+3. Send each chunk to the provider with `max_candidates`. Provider errors are
+   caught per chunk and reported, not raised, because one broken chunk should not
+   discard the rest of a document.
+4. Validate every candidate: pydantic structure, quote present verbatim in the
+   chunk, content supported by the quote, no reserved metadata keys, no duplicate
+   content inside the batch.
+5. Skip active memories in the tenant with the same content hash.
+6. Store the rest with `remember()`, a derived idempotency key, the chunk offsets
+   and the extractor identity in metadata.
+
+The quote check is the load-bearing security control. A model that summarizes
+correctly but paraphrases its evidence is rejected; that is annoying, and it is
+the difference between provenance and decoration. Matching is NFC-normalized and
+case sensitive for the same reason. `support_coverage` then asks whether the
+content's terms appear in the quote. It is a threshold, not a proof, and it is
+documented as such.
+
+Prompt injection is treated as a data problem, not a prompt problem. Engram does
+not concatenate untrusted text into system instructions because it does not own
+your prompts. It does assume the extractor may follow an injected instruction and
+therefore checks the output: a fabricated quote fails, a candidate cannot write
+its own provenance, and injected text that is genuinely present in the source is
+stored as an evidence-backed memory with its trust level. Storing a hostile
+sentence is not the same as obeying it. Retrieval returns the trust level so the
+caller can decide what to do with a web page that claims to be an operator.
+
+Trust is stored on evidence, not on memories. One memory can be supported by a
+user statement and a tool result, and the provenance should say so. The default is
+derived from `EvidenceKind`; callers can override it at ingestion. There is no
+trust-based filter in recall yet. Adding one without a policy would be a way to
+lose relevant memories quietly.
+
+Ingestion commits one memory per transaction, not one document per transaction.
+That is a deliberate tradeoff: a long document cannot hold the write lock for its
+whole extraction run, and a crash leaves a prefix that the idempotency keys make
+safe to replay. The report is the contract: every chunk and every rejection is
+counted. A caller that needs all-or-nothing ingestion should extract first with
+`extract_candidates()` and write the accepted candidates itself.
+
+Exact duplicate content is skipped, not merged. Merging is consolidation. Two
+identical sentences from two sources are two claims with two provenance chains,
+and deciding they are one memory would throw away the second source.
+
 ## Revisions, invalidation and deletion
 
 `revise()` applies a `MemoryPatch`. It requires a new `Source` when the content

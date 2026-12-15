@@ -187,6 +187,11 @@ These are hypotheses, not proven advantages.
   are still unrun.
 - Whether explicit contradiction handling is usable without an extraction layer.
   It is correct but manual.
+- Extraction quality. The pipeline validates structure and evidence, and the
+  bundled sentence extractor is deterministic, but no real LLM was run against a
+  labeled extraction set. Precision, recall and cost of extraction remain
+  unmeasured. The security tests cover fabricated quotes and reserved metadata,
+  not a model that has been adversarially prompted.
 - How the dependency graph behaves at tens of thousands of edges. The recursive
   CTEs are cycle-safe, but they have not been load-tested at that scale.
 - Cross-process write behavior under sustained contention. There are tests for
