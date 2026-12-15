@@ -277,3 +277,67 @@ def test_semantic_retrieval_requires_a_provider(tmp_path: Path) -> None:
         pytest.raises(InvalidStateError, match="semantic"),
     ):
         instance.recall("tenant-a", "billing", retrieval="semantic")
+
+
+def test_batch_dot_scores_matches_the_canonical_score() -> None:
+    pytest.importorskip("numpy")
+    from engram.embeddings import (
+        VECTOR_SCORE_ERROR_BOUND,
+        batch_dot_scores,
+        normalize_vector,
+        pack_vector,
+        stored_vector_similarity,
+    )
+
+    query = normalize_vector([0.1, -0.4, 0.9, 0.2, 0.7], 5)
+    vectors = [
+        normalize_vector([0.3, 0.1, -0.8, 0.5, 0.2], 5),
+        normalize_vector([-0.9, 0.2, 0.1, 0.3, 0.1], 5),
+        normalize_vector([0.2, 0.6, 0.4, -0.7, 0.1], 5),
+    ]
+    blobs = [pack_vector(vector) for vector in vectors]
+    scores = batch_dot_scores(query, blobs, 5)
+    assert scores is not None
+    for blob, score in zip(blobs, scores, strict=True):
+        canonical = stored_vector_similarity(query, blob, 5)
+        assert canonical is not None
+        assert score == pytest.approx(canonical, abs=VECTOR_SCORE_ERROR_BOUND)
+
+
+def test_batch_dot_scores_is_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    import engram.embeddings as embeddings
+
+    monkeypatch.setattr(embeddings, "_NP", None)
+    monkeypatch.setattr(embeddings, "_NP_CHECKED", True)
+    assert embeddings.numpy_available() is False
+    assert embeddings.batch_dot_scores((1.0, 0.0), [b"\x00" * 8], 2) is None
+
+
+def test_hybrid_ranking_is_the_same_without_numpy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _engram(tmp_path / "memory.db") as instance:
+        for index in range(40):
+            instance.remember(
+                "tenant-a",
+                f"service{index:03d} runs on platform{index % 4} in region{index % 5}",
+                source=_source(f"service{index:03d}"),
+            )
+        queries = ["service007 platform3", "service021 region1", "service039", "platform2 region4"]
+        with_numpy = {
+            query: [
+                (result.memory.id, result.semantic_score)
+                for result in instance.recall("tenant-a", query, track_access=False)
+            ]
+            for query in queries
+        }
+
+        import engram.embeddings as embeddings
+
+        monkeypatch.setattr(embeddings, "_NP", None)
+        monkeypatch.setattr(embeddings, "_NP_CHECKED", True)
+        for query in queries:
+            without = instance.recall("tenant-a", query, track_access=False)
+            assert [(result.memory.id, result.semantic_score) for result in without] == (
+                with_numpy[query]
+            )

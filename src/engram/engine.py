@@ -21,8 +21,11 @@ from typing import Any, cast
 from engram.db import Database
 from engram.embeddings import (
     DEFAULT_RRF_K,
+    VECTOR_SCORE_ERROR_BOUND,
     EmbeddingProvider,
+    batch_dot_scores,
     normalize_vector,
+    numpy_available,
     pack_vector,
     reciprocal_rank_fusion,
     stored_vector_similarity,
@@ -107,6 +110,8 @@ MAX_RECALL_LIMIT = 100
 MAX_FETCH_MULTIPLIER = 4
 MAX_FETCH_ROWS = 400
 RRF_CANDIDATE_FLOOR = 25
+VECTOR_POOL_FLOOR = 128
+VECTOR_SCAN_BATCH = 2_048
 DEFAULT_MIN_SIMILARITY = 0.0
 MAX_EMBED_BATCH = 256
 MAX_REVISION_RETRIES = 3
@@ -1811,33 +1816,36 @@ class Engram:
             JOIN memories AS m ON m.tenant_id = e.tenant_id AND m.id = e.memory_id
             WHERE {" AND ".join(where)}
             """  # noqa: S608 - where holds fixed fragments with bound parameters
-        nearest: list[tuple[float, str]] = []
-        invalid = 0
-        for row in conn.execute(
-            query,
-            [
-                self._embedding_model,
-                self._embedding_provider,
-                self._embedding_revision,
-                self._embedding_dimensions,
-                *params,
-            ],
-        ):
-            score = stored_vector_similarity(
-                query_vector,
-                row["vector"],
-                self._embedding_dimensions,
+        parameters = [
+            self._embedding_model,
+            self._embedding_provider,
+            self._embedding_revision,
+            self._embedding_dimensions,
+            *params,
+        ]
+        approximate = (
+            self._approximate_vector_scan(
+                conn,
+                query=query,
+                parameters=parameters,
+                query_vector=query_vector,
+                dimensions=self._embedding_dimensions,
+                limit=limit,
+                min_similarity=min_similarity,
             )
-            if score is None:
-                invalid += 1
-                continue
-            if score <= min_similarity:
-                continue
-            item = (score, str(row["memory_id"]))
-            if len(nearest) < limit:
-                heapq.heappush(nearest, item)
-            elif item > nearest[0]:
-                heapq.heapreplace(nearest, item)
+            if numpy_available()
+            else None
+        )
+        if approximate is not None:
+            nearest, invalid = approximate
+        else:
+            nearest, invalid = self._exact_vector_scan(
+                conn.execute(query, parameters),
+                query_vector=query_vector,
+                dimensions=self._embedding_dimensions,
+                limit=limit,
+                min_similarity=min_similarity,
+            )
 
         selected = sorted(nearest, key=lambda item: (-item[0], item[1]))
         memories = self._fetch_memory_rows(conn, tenant, [memory_id for _, memory_id in selected])
@@ -1848,6 +1856,114 @@ class Engram:
                 continue
             candidates.append(_ScoredMemory(memory=memory, score=score, semantic_score=score))
         return candidates, invalid
+
+    @staticmethod
+    def _exact_vector_scan(
+        rows: Iterable[sqlite3.Row],
+        *,
+        query_vector: Sequence[float],
+        dimensions: int,
+        limit: int,
+        min_similarity: float,
+    ) -> tuple[list[tuple[float, str]], int]:
+        """Score every vector with the canonical scalar dot product."""
+        nearest: list[tuple[float, str]] = []
+        invalid = 0
+        for row in rows:
+            score = stored_vector_similarity(query_vector, row[1], dimensions)
+            if score is None:
+                invalid += 1
+                continue
+            if score <= min_similarity:
+                continue
+            item = (score, str(row[0]))
+            if len(nearest) < limit:
+                heapq.heappush(nearest, item)
+            elif item > nearest[0]:
+                heapq.heapreplace(nearest, item)
+        return nearest, invalid
+
+    def _approximate_vector_scan(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        query: str,
+        parameters: Sequence[Any],
+        query_vector: Sequence[float],
+        dimensions: int,
+        limit: int,
+        min_similarity: float,
+    ) -> tuple[list[tuple[float, str]], int] | None:
+        """Shortlist vectors with numpy, then rank the shortlist exactly.
+
+        This is not an index. It still reads every stored vector, but scores them
+        in one float32 matrix-vector product per batch instead of a Python loop.
+        Only the shortlist gets a canonical float64 score, and the scan falls back
+        to the exact Python path when float32 error could have affected the cutoff.
+        Returns None when the caller should use that path.
+        """
+        pool_size = min(MAX_FETCH_ROWS, max(limit * 8, VECTOR_POOL_FLOOR))
+        cursor = conn.execute(query, parameters)
+        approximate: list[tuple[float, str]] = []
+        blobs: dict[str, bytes] = {}
+        discarded_max = -math.inf
+        discarded = 0
+        invalid = 0
+        while True:
+            batch = cursor.fetchmany(VECTOR_SCAN_BATCH)
+            if not batch:
+                break
+            ids: list[str] = []
+            batch_blobs: list[bytes] = []
+            for row in batch:
+                blob = row[1]
+                if not isinstance(blob, (bytes, bytearray)) or len(blob) != dimensions * 4:
+                    invalid += 1
+                    continue
+                ids.append(str(row[0]))
+                batch_blobs.append(bytes(blob))
+            if not batch_blobs:
+                continue
+            scores = batch_dot_scores(query_vector, batch_blobs, dimensions)
+            if scores is None:
+                return None
+            for memory_id, blob, score in zip(ids, batch_blobs, scores, strict=True):
+                item = (score, memory_id)
+                if len(approximate) < pool_size:
+                    heapq.heappush(approximate, item)
+                    blobs[memory_id] = blob
+                elif item > approximate[0]:
+                    evicted_score, evicted_id = heapq.heapreplace(approximate, item)
+                    blobs.pop(evicted_id, None)
+                    blobs[memory_id] = blob
+                    discarded_max = max(discarded_max, evicted_score)
+                    discarded += 1
+                else:
+                    discarded_max = max(discarded_max, score)
+                    discarded += 1
+
+        exact: list[tuple[float, str]] = []
+        for _, memory_id in approximate:
+            canonical = stored_vector_similarity(query_vector, blobs[memory_id], dimensions)
+            if canonical is None:
+                invalid += 1
+                continue
+            if canonical <= min_similarity:
+                continue
+            item = (canonical, memory_id)
+            if len(exact) < limit:
+                heapq.heappush(exact, item)
+            elif item > exact[0]:
+                heapq.heapreplace(exact, item)
+
+        if discarded:
+            # A dropped row can only change the answer if its canonical score is
+            # within float32 error of the current cutoff. When it might, the
+            # caller rescans every vector the slow, exact way.
+            cutoff = exact[-1][0] if len(exact) == limit else -math.inf
+            if discarded_max + VECTOR_SCORE_ERROR_BOUND >= cutoff:
+                return None
+        return exact, invalid
 
     def _count_stale_vectors(
         self,

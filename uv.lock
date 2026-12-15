@@ -213,6 +213,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+fast = [
+    { name = "numpy" },
+]
 semantic = [
     { name = "sentence-transformers" },
 ]
@@ -227,10 +230,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "numpy", marker = "extra == 'fast'", specifier = ">=1.26" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "sentence-transformers", marker = "extra == 'semantic'", specifier = ">=3.0,<6" },
 ]
-provides-extras = ["semantic"]
+provides-extras = ["fast", "semantic"]
 
 [package.metadata.requires-dev]
 dev = [

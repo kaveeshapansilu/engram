@@ -253,16 +253,22 @@ derived from `EvidenceKind`; callers can override it at ingestion. There is no
 trust-based filter in recall yet. Adding one without a policy would be a way to
 lose relevant memories quietly.
 
-Ingestion commits one memory per transaction, not one document per transaction.
-That is a deliberate tradeoff: a long document cannot hold the write lock for its
-whole extraction run, and a crash leaves a prefix that the idempotency keys make
-safe to replay. The report is the contract: every chunk and every rejection is
-counted. A caller that needs all-or-nothing ingestion should extract first with
-`extract_candidates()` and write the accepted candidates itself.
+Ingestion commits one memory per transaction by default, not one document per
+transaction. That is a deliberate tradeoff: a long document cannot hold the write
+lock for its whole extraction run, and a crash leaves a prefix that the
+idempotency keys make safe to replay. `atomic=True` is the other contract: one
+bounded transaction for the whole document, so a failure leaves nothing behind.
+Extraction, validation and embedding still happen before the transaction, and
+atomic ingestion refuses batches over `MAX_ATOMIC_CANDIDATES`. The report is the
+contract either way: every chunk and every rejection is counted.
 
-Exact duplicate content is skipped, not merged. Merging is consolidation. Two
-identical sentences from two sources are two claims with two provenance chains,
-and deciding they are one memory would throw away the second source.
+Exact duplicate content is not written twice. The duplicate check runs inside the
+write transaction, so two concurrent ingestions cannot both insert the same
+content. A second source with the same content is independent evidence, not a new
+claim, so the evidence row is attached to the existing memory and counted
+separately (`duplicates` and `evidence_added`). Replaying the same source and
+quote writes nothing. Merging two differently worded claims that mean the same
+thing is still consolidation, which this layer does not do.
 
 ## Revisions, invalidation and deletion
 
@@ -325,8 +331,12 @@ with a source, a confidence, and a way to turn it off.
 **Optional embeddings, exact scan.** Lexical retrieval is fast, local,
 explainable and needs no model. Hybrid retrieval adds a caller-supplied provider
 and fuses ranks. The exact scan is honest about its cost: linear in the tenant's
-vector count. At some size that stops being acceptable. That is the point where a
-measured index earns its place.
+vector count. An optional numpy batch path scores float32 vectors in chunks,
+shortlists candidates and re-scores the shortlist with the canonical scalar dot
+product, falling back to the scalar scan when float32 error could affect the
+cutoff. That changes the constant, not the complexity. At some size the linear
+scan stops being acceptable. That is the point where a measured index earns its
+place, and this repository still has not justified one.
 
 **The bundled embedder is not semantic.** It hashes words and character n-grams,
 so it catches typos and morphology and misses synonyms. Treating its benchmark as

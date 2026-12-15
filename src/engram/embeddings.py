@@ -9,13 +9,14 @@ useful for tests and as a lexical baseline. It is not a semantic model.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import math
 import re
 import sys
 import unicodedata
 from array import array
 from collections.abc import Callable, Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from engram.errors import EmbeddingError, StorageError
 from engram.models import (
@@ -29,6 +30,9 @@ DEFAULT_HASHING_DIMENSIONS = 512
 DEFAULT_NGRAM_SIZE = 3
 DEFAULT_RRF_K = 60
 MAX_PROVIDER_BATCH = 256
+VECTOR_SCORE_ERROR_BOUND = 1e-3
+_NP: Any | None = None
+_NP_CHECKED = False
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
@@ -369,6 +373,55 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
         return 0.0
     similarity = math.sumprod(left, right) / (left_norm * right_norm)
     return max(-1.0, min(1.0, similarity))
+
+
+def numpy_available() -> bool:
+    """Whether the optional acceleration module can be imported.
+
+    Numpy is not a core dependency. It is imported on first use so a lexical-only
+    process does not pay the import cost.
+    """
+    return _numpy() is not None
+
+
+def _numpy() -> Any | None:
+    global _NP, _NP_CHECKED
+    if not _NP_CHECKED:
+        _NP_CHECKED = True
+        try:
+            _NP = importlib.import_module("numpy")
+        except ImportError:
+            _NP = None
+    return _NP
+
+
+def batch_dot_scores(
+    vector: Sequence[float],
+    blobs: Sequence[bytes],
+    dimensions: int,
+) -> list[float] | None:
+    """Score several stored float32 vectors in one matrix-vector product.
+
+    Returns None when numpy is unavailable. The scores are float32 approximations
+    of ``stored_vector_similarity``; callers that need the stored ranking must
+    re-score the shortlisted rows with the canonical path. The difference is
+    bounded by float32 accumulation error over ``dimensions`` terms, well below
+    ``VECTOR_SCORE_ERROR_BOUND`` for unit vectors.
+    """
+    np = _numpy()
+    if np is None:
+        return None
+    if not blobs:
+        return []
+    expected = dimensions * 4
+    for blob in blobs:
+        if len(blob) != expected:
+            raise ValueError("stored embedding has the wrong byte length")
+    # Vectors are packed little-endian float32 by ``pack_vector``.
+    joined = b"".join(bytes(blob) for blob in blobs)
+    matrix = np.frombuffer(joined, dtype="<f4").reshape(len(blobs), dimensions)
+    query = np.asarray(vector, dtype="<f4")
+    return [float(score) for score in matrix @ query]
 
 
 def reciprocal_rank_fusion(
