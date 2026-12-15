@@ -2667,11 +2667,14 @@ class Engram:
             now=now,
         )
         where = ["memory_fts MATCH ?", *clauses]
+        # CROSS JOIN pins the FTS table first. With a plain JOIN, SQLite can
+        # decide to scan memories through the tenant/validity index before it
+        # consults MATCH, which turns a selective query into a full tenant scan.
         rows = conn.execute(
             f"""
             SELECT m.*, bm25(memory_fts, 1.0, 0.5) AS bm25_rank
             FROM memory_fts
-            JOIN memories AS m ON m.rowid = memory_fts.rowid
+            CROSS JOIN memories AS m ON m.rowid = memory_fts.rowid
             WHERE {" AND ".join(where)}
             ORDER BY bm25_rank ASC
             LIMIT ?
