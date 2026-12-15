@@ -216,8 +216,11 @@ class ReasoningProvider(Protocol):
     missing rationale is an explicit error rather than a silent write.
     """
 
-    name: str
-    model: str
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def model(self) -> str: ...
 
     def propose(self, request: ReasoningRequest) -> ReasoningDecision | Mapping[str, Any]: ...
 

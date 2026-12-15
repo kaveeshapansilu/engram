@@ -50,6 +50,8 @@ class EvalMemory:
     kind: MemoryKind = MemoryKind.SEMANTIC
     tags: tuple[str, ...] = ()
     occurred_at: datetime | None = None
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
     expires_in_days: int | None = None
     invalidate: bool = False
 
@@ -147,6 +149,8 @@ def _memories() -> list[EvalMemory]:
             "The office is in Shoreditch.",
             tags=("office",),
             occurred_at=_now() - timedelta(days=900),
+            valid_from=_now() - timedelta(days=900),
+            valid_to=_now() - timedelta(days=10),
         ),
         EvalMemory(
             "office-new",
@@ -154,6 +158,7 @@ def _memories() -> list[EvalMemory]:
             "The office moved to Camden in 2026.",
             tags=("office",),
             occurred_at=_now() - timedelta(days=10),
+            valid_from=_now() - timedelta(days=10),
         ),
         EvalMemory(
             "rate-limit-100",
@@ -248,7 +253,7 @@ def _queries() -> list[EvalQuery]:
             "where is the office?",
             relevant=("office-new",),
             forbidden=("office-old",),
-            note="Retrieval has no temporal supersession rule yet.",
+            note="The old office claim has a closed validity window.",
         ),
         EvalQuery(
             "invalidated",
@@ -342,17 +347,17 @@ def _evaluate_no_answer_policy(
     k: int,
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
-    for query in _no_answer_queries():
+    for no_answer_query in _no_answer_queries():
         baseline = engram.recall(
             "tenant-a",
-            query.query,
+            no_answer_query.query,
             limit=k,
             retrieval=retrieval,
             track_access=False,
         )
         filtered = engram.recall(
             "tenant-a",
-            query.query,
+            no_answer_query.query,
             limit=k,
             retrieval=retrieval,
             track_access=False,
@@ -360,9 +365,9 @@ def _evaluate_no_answer_policy(
         )
         rows.append(
             {
-                "key": query.key,
-                "split": query.split,
-                "query": query.query,
+                "key": no_answer_query.key,
+                "split": no_answer_query.split,
+                "query": no_answer_query.query,
                 "returned": len(baseline),
                 "returned_with_policy": len(filtered),
             }
@@ -434,6 +439,8 @@ def _insert(engram: Engram, memories: Iterable[EvalMemory]) -> dict[str, Memory]
             tags=item.tags,
             source=Source(kind="import", id=f"eval:{item.key}", quote=item.content),
             occurred_at=item.occurred_at,
+            valid_from=item.valid_from,
+            valid_to=item.valid_to,
             expires_at=expires_at,
         )
         inserted[item.key] = memory
