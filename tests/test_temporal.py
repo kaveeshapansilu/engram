@@ -281,3 +281,28 @@ def test_temporal_migration_backfills_legacy_rows(
         memory = instance.get("tenant-a", "mem_legacy")
         assert memory.valid_from == datetime(2026, 1, 1, tzinfo=UTC)
         assert memory.valid_to is None
+
+
+def test_out_of_order_ingestion_keeps_occurrence_time(
+    engram: Engram,
+    source: Callable[..., Source],
+) -> None:
+    newer = engram.remember(
+        "tenant-a",
+        "Alice lives in Berlin",
+        source=source("Berlin", observed_at=_at(2026)),
+        occurred_at=_at(2026),
+    )
+    older = engram.remember(
+        "tenant-a",
+        "Alice lives in London",
+        source=source("London", observed_at=_at(2024)),
+        occurred_at=_at(2024),
+    )
+
+    assert newer.created_at > newer.valid_from
+    assert older.created_at > older.valid_from
+    assert older.valid_from < newer.valid_from
+
+    historical = engram.recall("tenant-a", "Alice", as_of=_at(2025), track_access=False)
+    assert [result.memory.id for result in historical] == [older.id]
