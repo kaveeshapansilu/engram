@@ -154,6 +154,39 @@ Reported metrics:
 No model was run. The heuristic baseline is not evidence that an LLM classifies
 contradictions well, and the fixture is too small to support a general claim.
 
+## Context selection evaluation
+
+`context_eval.py` packs context with the baseline selector and with
+`assemble_context`, including dependency support. It reports gold recall,
+precision, support recall, forbidden inclusions, redundant exclusions and mean
+tokens, overall and per split.
+
+```bash
+uv run python benchmarks/context_eval.py
+uv run python benchmarks/context_eval.py --rows --json
+```
+
+There are 17 memories and 12 queries: 8 in `dev` and 4 in `holdout`. One fixture
+(`auth-legacy`) has a closed validity window in the past, so the temporal path is
+exercised instead of a label that filtering cannot reach. The `filtered` arm sets
+`ContextPolicy.min_relevance=0.5`; dependency parents are exempt from the floor
+because a parent can be relevant as support without matching the query.
+
+The last run on the development machine, with whitespace token estimates:
+
+| arm | gold recall | precision | support | forbidden | tokens |
+| --- | --- | --- | --- | --- | --- |
+| baseline | 0.958 | 0.493 | 0.333 | 2 | 66.6 |
+| pipeline | 1.000 | 0.521 | 0.667 | 2 | 71.1 |
+| filtered | 1.000 | 0.736 | 1.000 | 1 | 49.2 |
+
+The remaining forbidden inclusion is `analytics-db` on the "billing database
+region" query. Its content lexically matches almost every term, and no score
+threshold separates it from the gold row. That is a retrieval precision problem,
+not a packaging bug; the relevance floor reduces it and costs some context.
+The holdout rows are reported separately, and the floor was chosen on the dev
+rows before the holdout rows were added.
+
 ## Dependency graph benchmark
 
 `graph_bench.py` measures cascading invalidation and dependency reassessment on

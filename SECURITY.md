@@ -215,8 +215,9 @@ budget at 200,000 tokens and the candidate count at 100.
 `ENGRAM_MAX_CONCURRENT_REQUESTS` (default 32) returns 503 with `Retry-After`
 instead of queueing without bound. `ENGRAM_RATE_LIMIT_PER_MINUTE` (default 600)
 and `ENGRAM_RATE_LIMIT_BURST` (default 60) apply a token bucket per authenticated
-principal and return 429 with `Retry-After`. Set the rate limit to 0 to disable
-it. The bucket lives in process memory, so a deployment with N workers allows
+principal and return 429 with `Retry-After`. Failed authentication attempts have
+their own bucket per client address, so guessing a token is limited without
+charging a valid caller. Set the rate limit to 0 to disable it. The bucket lives in process memory, so a deployment with N workers allows
 roughly N times the configured rate. That is documented for what it is. If you
 need an exact global limit, put it in the reverse proxy or a shared store; do
 not pretend this dict is one.

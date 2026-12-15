@@ -487,3 +487,23 @@ def test_concurrency_saturation_returns_503_not_a_queue() -> None:
 
     asyncio.run(scenario())
     assert statuses == [503, 200]
+
+
+def test_repeated_authentication_failures_are_rate_limited(engram: Engram) -> None:
+    app = create_app(
+        engram,
+        StaticTokenAuthenticator(
+            {TOKEN_A: Principal(subject="alice", tenant_id=TENANT_A, scopes=frozenset({"read"}))}
+        ),
+        limits=ServerLimits(rate_limit_per_minute=1, rate_limit_burst=1),
+    )
+
+    with TestClient(app) as limited:
+        first = limited.get("/v1/stats", headers=_headers("wrong-token-value"))
+        second = limited.get("/v1/stats", headers=_headers("wrong-token-value"))
+        good = limited.get("/v1/stats", headers=_headers(TOKEN_A))
+
+    assert first.status_code == 401
+    assert second.status_code == 429
+    assert second.json()["detail"] == "too many failed authentication attempts"
+    assert good.status_code == 200

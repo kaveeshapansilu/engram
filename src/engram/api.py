@@ -300,14 +300,25 @@ def _principal(
             detail="expected Authorization: Bearer <token>",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    limiter: InMemoryRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
     principal = _authenticator(request).authenticate(token.strip())
     if principal is None:
+        # Only failed attempts consume this bucket, so a valid client is not
+        # penalized and a guessing loop hits a wall before it becomes a load test.
+        client = request.client.host if request.client is not None else "unknown"
+        if limiter is not None:
+            retry_after = limiter.check(f"auth-failure:{client}")
+            if retry_after:
+                raise HTTPException(
+                    status_code=429,
+                    detail="too many failed authentication attempts",
+                    headers={"Retry-After": str(retry_after)},
+                )
         raise HTTPException(
             status_code=401,
             detail="invalid bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    limiter: InMemoryRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
     if limiter is not None:
         retry_after = limiter.check(f"{principal.tenant_id}:{principal.subject}")
         if retry_after:
