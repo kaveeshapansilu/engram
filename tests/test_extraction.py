@@ -219,8 +219,80 @@ def test_reingesting_the_same_source_does_not_duplicate(tmp_path: Path) -> None:
         assert first.stored == 2
         assert second.stored == 0
         assert second.duplicates == 2
+        assert second.evidence_added == 0
         assert instance.stats("tenant-a").total == 2
+        assert instance.stats("tenant-a").evidence == 2
         assert len({*first.memory_ids, *second.memory_ids}) == 2
+        assert set(second.duplicate_memory_ids) == set(first.memory_ids)
+
+
+def test_the_same_content_from_a_different_source_keeps_both_pieces_of_evidence(
+    tmp_path: Path,
+) -> None:
+    text = "Billing deploys on Friday."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        first = instance.ingest("tenant-a", text, source_kind="document", source_id="doc-1")
+        second = instance.ingest("tenant-a", text, source_kind="conversation", source_id="thread-1")
+        assert first.stored == 1
+        assert second.stored == 0
+        assert second.duplicates == 1
+        assert second.evidence_added == 1
+        assert second.duplicate_memory_ids == first.memory_ids
+
+        (memory_id,) = first.memory_ids
+        evidence = instance.evidence("tenant-a", memory_id)
+        assert [row.source_id for row in evidence] == ["doc-1#chunk-0", "thread-1#chunk-0"]
+        assert [row.trust for row in evidence] == ["document", "user"]
+        assert instance.stats("tenant-a").evidence == 2
+        assert instance.stats("tenant-a").total == 1
+
+
+def test_repeated_evidence_from_one_source_is_not_counted_as_corroboration(
+    tmp_path: Path,
+) -> None:
+    text = "Billing deploys on Friday."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        first = instance.ingest("tenant-a", text, source_kind="document", source_id="doc-1")
+        for _ in range(3):
+            report = instance.ingest("tenant-a", text, source_kind="document", source_id="doc-1")
+            assert report.evidence_added == 0
+        (memory_id,) = first.memory_ids
+        evidence = instance.evidence("tenant-a", memory_id)
+        assert len(evidence) == 1
+        assert len({row.source_id for row in evidence}) == 1
+
+
+def test_concurrent_duplicate_ingestion_associates_evidence_once(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "memory.db"
+    text = "Billing deploys on Friday."
+    first = Engram(path, extractor=SentenceExtractionProvider())
+    second = Engram(path, extractor=SentenceExtractionProvider())
+    barrier = Barrier(2)
+    try:
+
+        def worker(instance: Engram, source_id: str) -> tuple[int, int]:
+            barrier.wait()
+            report = instance.ingest("tenant-a", text, source_kind="document", source_id=source_id)
+            return report.stored, report.evidence_added
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(
+                executor.map(
+                    lambda pair: worker(*pair),
+                    [(first, "doc-a"), (second, "doc-b")],
+                )
+            )
+        assert sorted(outcomes) == [(0, 1), (1, 0)]
+        assert first.stats("tenant-a").total == 1
+        assert first.stats("tenant-a").evidence == 2
+    finally:
+        first.close()
+        second.close()
 
 
 def test_one_bad_chunk_does_not_drop_the_others(tmp_path: Path) -> None:
@@ -453,6 +525,114 @@ def test_ingest_key_is_stable_across_sources_and_processes(tmp_path: Path) -> No
         assert second.duplicates == 1
         assert second.memory_ids == ()
         assert instance.get("tenant-a", first.memory_ids[0]).idempotency_key is not None
+
+
+def test_atomic_ingestion_stores_the_whole_document(tmp_path: Path) -> None:
+    text = "Billing deploys on Friday. The office is in Camden."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        report = instance.ingest(
+            "tenant-a",
+            text,
+            source_kind="document",
+            source_id="doc-1",
+            atomic=True,
+        )
+        assert report.stored == 2
+        assert report.chunk_errors == ()
+        assert instance.stats("tenant-a").total == 2
+        assert instance.stats("tenant-a").evidence == 2
+
+
+def test_atomic_ingestion_rolls_back_the_whole_document_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = "Billing deploys on Friday. The office is in Camden."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        original = instance._insert_memory_row
+        calls = 0
+
+        def explode(*args: object, **kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected persistence failure")
+            original(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(instance, "_insert_memory_row", explode)
+        with pytest.raises(RuntimeError, match="injected persistence failure"):
+            instance.ingest(
+                "tenant-a",
+                text,
+                source_kind="document",
+                source_id="doc-1",
+                atomic=True,
+            )
+        assert instance.stats("tenant-a").total == 0
+        assert instance.stats("tenant-a").evidence == 0
+        assert instance.audit("tenant-a") == []
+
+
+def test_non_atomic_ingestion_keeps_the_prefix_that_committed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = "Billing deploys on Friday. The office is in Camden."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        original = instance._insert_memory_row
+        calls = 0
+
+        def explode(*args: object, **kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected persistence failure")
+            original(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(instance, "_insert_memory_row", explode)
+        with pytest.raises(RuntimeError, match="injected persistence failure"):
+            instance.ingest(
+                "tenant-a",
+                text,
+                source_kind="document",
+                source_id="doc-1",
+            )
+        assert instance.stats("tenant-a").total == 1
+        assert instance.stats("tenant-a").evidence == 1
+
+
+def test_atomic_ingestion_is_bounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engram.engine, "MAX_ATOMIC_CANDIDATES", 1)
+    text = "Billing deploys on Friday. The office is in Camden."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        with pytest.raises(InvalidInputError, match="atomic ingestion is limited"):
+            instance.ingest(
+                "tenant-a",
+                text,
+                source_kind="document",
+                source_id="doc-1",
+                atomic=True,
+            )
+        assert instance.stats("tenant-a").total == 0
+
+
+def test_atomic_ingestion_keeps_independent_evidence(tmp_path: Path) -> None:
+    text = "Billing deploys on Friday."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        first = instance.ingest(
+            "tenant-a", text, source_kind="document", source_id="doc-1", atomic=True
+        )
+        second = instance.ingest(
+            "tenant-a", text, source_kind="web", source_id="page-1", atomic=True
+        )
+        assert first.stored == 1
+        assert second.stored == 0
+        assert second.evidence_added == 1
+        (memory_id,) = first.memory_ids
+        assert len(instance.evidence("tenant-a", memory_id)) == 2
 
 
 def test_chunk_limit_is_enforced_while_chunking() -> None:

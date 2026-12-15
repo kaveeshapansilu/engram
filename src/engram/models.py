@@ -604,7 +604,9 @@ class IngestionReport(BaseModel):
     stored: int
     duplicates: int
     rejected: int
+    evidence_added: int = 0
     memory_ids: tuple[str, ...] = ()
+    duplicate_memory_ids: tuple[str, ...] = ()
     rejections: tuple[CandidateRejection, ...] = ()
     chunk_errors: tuple[str, ...] = ()
 

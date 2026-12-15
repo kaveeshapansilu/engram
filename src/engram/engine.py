@@ -35,6 +35,7 @@ from engram.errors import (
     InvalidInputError,
     InvalidStateError,
     NotFoundError,
+    StorageError,
 )
 from engram.extraction import (
     DEFAULT_MAX_CANDIDATES,
@@ -130,8 +131,25 @@ class _ChunkExtraction:
     error: str | None
 
 
+@dataclass(frozen=True)
+class _CandidateWrite:
+    """One validated candidate, ready to be persisted.
+
+    The source and metadata are built once so the same object can be written by
+    the per-memory path or the atomic document path without re-deriving offsets.
+    """
+
+    result: _ChunkExtraction
+    candidate: ExtractedCandidate
+    digest: str
+    metadata: dict[str, Any]
+    source: Source
+    idempotency_key: str
+
+
 TRUST_LEVELS = frozenset({"user", "tool", "web", "document", "unknown"})
 MAX_EXTRACTION_CANDIDATES = 100
+MAX_ATOMIC_CANDIDATES = 1_000
 
 
 class _RevisionRace(Exception):
@@ -272,23 +290,19 @@ class Engram:
         # transaction below.
         vector = self._embed_texts([text])[0] if self._embedder is not None else None
         now = utc_now()
-        memory = Memory(
-            tenant_id=tenant,
-            id=new_id("mem"),
+        memory = self._build_memory(
+            tenant=tenant,
+            text=text,
+            source=source,
             kind=memory_kind,
-            content=text,
-            status=MemoryStatus.ACTIVE,
             tags=tag_tuple,
             metadata=meta,
             importance=importance,
             confidence=confidence,
-            version=1,
             occurred_at=occurrence,
-            created_at=now,
-            updated_at=now,
             expires_at=expiry,
-            access_count=0,
             idempotency_key=key,
+            now=now,
         )
 
         with self._db.write() as conn:
@@ -304,65 +318,15 @@ class Engram:
                         )
                     return self._memory_from_row(existing)
 
-            conn.execute(
-                """
-                INSERT INTO memories (
-                    tenant_id, id, kind, content, content_sha256, tags, tags_text,
-                    metadata, status, importance, confidence, version, occurred_at,
-                    created_at, updated_at, expires_at, invalidated_at,
-                    invalidation_reason, last_accessed_at, access_count, idempotency_key
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
-                """,
-                (
-                    memory.tenant_id,
-                    memory.id,
-                    memory.kind.value,
-                    memory.content,
-                    content_sha256(memory.content),
-                    canonical_json(list(memory.tags)),
-                    " ".join(memory.tags),
-                    canonical_json(memory.metadata),
-                    memory.status.value,
-                    memory.importance,
-                    memory.confidence,
-                    memory.version,
-                    to_db_timestamp(memory.occurred_at),
-                    to_db_timestamp(memory.created_at),
-                    to_db_timestamp(memory.updated_at),
-                    to_db_timestamp(memory.expires_at) if memory.expires_at else None,
-                    None,
-                    None,
-                    None,
-                    0,
-                    memory.idempotency_key,
-                ),
-            )
-            self._insert_evidence(conn, memory, source, now)
-            self._insert_version(conn, memory, actor=actor, reason="created", created_at=now)
-            self._audit(
+            self._insert_memory_row(
                 conn,
-                tenant=tenant,
-                action="memory.created",
-                memory_id=memory.id,
+                memory=memory,
+                source=source,
                 actor=actor,
-                detail={
-                    "kind": memory.kind.value,
-                    "content_sha256": content_sha256(memory.content),
-                    "source_id": source.id,
-                },
-                created_at=now,
+                now=now,
+                digest=digest,
+                vector=vector,
             )
-            if vector is not None:
-                self._store_embedding(
-                    conn,
-                    tenant=tenant,
-                    memory_id=memory.id,
-                    content_hash=digest,
-                    vector=vector,
-                    now=now,
-                )
         return memory
 
     def revise(
@@ -913,19 +877,26 @@ class Engram:
         source_id: str,
         max_candidates: int = DEFAULT_MAX_CANDIDATES,
         trust: TrustLevel | None = None,
+        atomic: bool = False,
         actor: str = "ingestion",
     ) -> IngestionReport:
         """Extract candidates from a document and store the ones that survive.
 
         Every stored memory carries the quote that supports it and the offsets of
         that quote in the chunk. Chunks that fail extraction are reported and do
-        not stop the rest of the document. Writes commit per memory, so a crash
-        leaves a prefix of the batch; retrying the same source is safe because
-        the idempotency keys are derived from the source and content.
+        not stop the rest of the document.
 
-        Exact duplicate content in the tenant is skipped rather than merged. Two
-        memories that say the same thing are still two claims, and deciding they
-        are one is consolidation, which this layer does not do.
+        By default writes commit per memory. A crash can leave a replay-safe
+        prefix of the document, because the idempotency keys are derived from the
+        source and content. Pass ``atomic=True`` to persist the whole document in
+        one transaction; extraction, validation and embedding still happen before
+        the transaction starts. Atomic ingestion is bounded so one bad document
+        cannot hold the write lock for an unbounded time.
+
+        Exact duplicate content in the tenant is skipped rather than merged. A
+        second source with the same quote is independent evidence and is attached
+        to the existing memory. Repeating the same source and quote is a replay
+        and writes nothing.
         """
         tenant = self._tenant(tenant_id)
         kind = self._evidence_kind(source_kind)
@@ -934,6 +905,8 @@ class Engram:
         limit = self._candidate_limit(max_candidates)
         trust_value = self._trust(trust)
         actor = self._actor(actor)
+        if not isinstance(atomic, bool):
+            raise InvalidInputError("atomic must be a boolean")
         results = self._extract_chunks(
             tenant=tenant,
             text=body,
@@ -943,55 +916,83 @@ class Engram:
         )
         _, provider, model = self._extraction_identity()
 
-        accepted = [candidate for result in results for candidate in result.accepted]
-        existing = self._existing_active_ids(
-            tenant, [content_sha256(candidate.content) for candidate in accepted]
+        writes = self._candidate_writes(
+            results,
+            kind=kind,
+            trust=trust_value,
+            provider=provider,
+            model=model,
+            source_id=source,
         )
-        stored = 0
-        duplicates = 0
-        memory_ids: list[str] = []
-        seen: set[str] = set()
-        for result in results:
-            for candidate in result.accepted:
-                digest = content_sha256(candidate.content)
-                if digest in existing or digest in seen:
-                    duplicates += 1
-                    continue
-                seen.add(digest)
-                span = locate_quote(candidate.quote, result.chunk.text)
-                metadata = {
-                    **candidate.metadata,
-                    "extractor": provider,
-                    "extractor_model": model,
-                    "chunk_index": result.chunk.index,
-                    "chunk_start": result.chunk.start,
-                    "chunk_end": result.chunk.end,
-                }
-                if span is not None:
-                    metadata["span_start"], metadata["span_end"] = span
-                memory = self.remember(
-                    tenant,
-                    candidate.content,
-                    source=Source(
-                        kind=kind,
-                        id=result.source_id,
-                        quote=candidate.quote,
-                        trust=trust_value,
-                        metadata={
-                            "chunk_index": result.chunk.index,
-                            "span_start": metadata.get("span_start"),
-                            "span_end": metadata.get("span_end"),
-                        },
-                    ),
-                    kind=candidate.kind,
-                    tags=candidate.tags,
-                    metadata=metadata,
-                    confidence=candidate.confidence,
-                    idempotency_key=self._ingest_key(source, result.chunk.index, digest),
+        if atomic and len(writes) > MAX_ATOMIC_CANDIDATES:
+            raise InvalidInputError(
+                f"atomic ingestion is limited to {MAX_ATOMIC_CANDIDATES} candidates; "
+                "split the source or use atomic=False"
+            )
+
+        if not atomic:
+            # Skip the provider call for candidates that are already stored. The
+            # transaction re-checks, so a race can only add an extra embedding
+            # call, never a duplicate row.
+            known = self._existing_active_memories(tenant, [write.digest for write in writes])
+            stored = 0
+            duplicates = 0
+            evidence_added = 0
+            memory_ids: list[str] = []
+            duplicate_ids: list[str] = []
+            for write in writes:
+                vector = None
+                if self._embedder is not None and write.digest not in known:
+                    vector = self._embed_texts([write.candidate.content])[0]
+                memory_id, was_stored, added = self._persist_candidate(
+                    tenant=tenant,
+                    write=write,
+                    vector=vector,
                     actor=actor,
                 )
-                stored += 1
-                memory_ids.append(memory.id)
+                if was_stored:
+                    stored += 1
+                    memory_ids.append(memory_id)
+                else:
+                    duplicates += 1
+                    if memory_id not in duplicate_ids:
+                        duplicate_ids.append(memory_id)
+                    if added:
+                        evidence_added += 1
+        else:
+            # One bounded transaction. The provider has already run, so the lock
+            # covers SQLite writes only. A failure rolls the whole document back.
+            vectors: list[tuple[float, ...] | None] = []
+            if self._embedder is not None and writes:
+                embedded = self._embed_texts([write.candidate.content for write in writes])
+                vectors = list(embedded)
+            else:
+                vectors = [None] * len(writes)
+            stored = 0
+            duplicates = 0
+            evidence_added = 0
+            memory_ids = []
+            duplicate_ids = []
+            now = utc_now()
+            with self._db.write() as conn:
+                for write, vector in zip(writes, vectors, strict=True):
+                    memory_id, was_stored, added = self._persist_candidate_in_conn(
+                        conn,
+                        tenant=tenant,
+                        write=write,
+                        vector=vector,
+                        actor=actor,
+                        now=now,
+                    )
+                    if was_stored:
+                        stored += 1
+                        memory_ids.append(memory_id)
+                    else:
+                        duplicates += 1
+                        if memory_id not in duplicate_ids:
+                            duplicate_ids.append(memory_id)
+                        if added:
+                            evidence_added += 1
 
         rejections = tuple(rejection for result in results for rejection in result.rejections)
         return IngestionReport(
@@ -1004,7 +1005,9 @@ class Engram:
             stored=stored,
             duplicates=duplicates,
             rejected=len(rejections),
+            evidence_added=evidence_added,
             memory_ids=tuple(memory_ids),
+            duplicate_memory_ids=tuple(duplicate_ids),
             rejections=rejections,
             chunk_errors=tuple(result.error for result in results if result.error is not None),
         )
@@ -1456,6 +1459,63 @@ class Engram:
             if self._fetch_memory_row(conn, tenant, memory_id) is None:
                 raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
             return self._evidence_for(conn, tenant, memory_id)
+
+    def attach_evidence(
+        self,
+        tenant_id: str,
+        memory_id: str,
+        source: Source,
+        *,
+        actor: str = "api",
+    ) -> tuple[Evidence, bool]:
+        """Attach another piece of evidence to an existing memory.
+
+        Repeated ingestion of the same source and quote is a no-op: the unique
+        constraint is part of the identity, not an error. A different source with
+        the same quote is independent evidence and is kept. The boolean is True
+        when a new row was written.
+        """
+        tenant = self._tenant(tenant_id)
+        memory_id = self._memory_id(memory_id)
+        source = self._source(source)
+        actor = self._actor(actor)
+        now = utc_now()
+        with self._db.write() as conn:
+            if self._fetch_memory_row(conn, tenant, memory_id) is None:
+                raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
+            inserted = self._insert_evidence_row(
+                conn,
+                tenant=tenant,
+                memory_id=memory_id,
+                source=source,
+                now=now,
+            )
+            if inserted is not None:
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="evidence.attached",
+                    memory_id=memory_id,
+                    actor=actor,
+                    detail={
+                        "source_id": source.id,
+                        "kind": source.kind.value,
+                        "trust": source.effective_trust,
+                        "quote_sha256": content_sha256(source.quote),
+                    },
+                    created_at=now,
+                )
+                return inserted, True
+            existing = conn.execute(
+                """
+                SELECT * FROM evidence
+                WHERE tenant_id = ? AND memory_id = ? AND source_id = ? AND quote_sha256 = ?
+                """,
+                (tenant, memory_id, source.id, content_sha256(source.quote)),
+            ).fetchone()
+        if existing is None:
+            raise StorageError("evidence insert was ignored but no matching row exists")
+        return self._evidence_from_row(existing), False
 
     def history(self, tenant_id: str, memory_id: str) -> list[MemoryVersion]:
         tenant = self._tenant(tenant_id)
@@ -2014,10 +2074,27 @@ class Engram:
         source: Source,
         now: datetime,
     ) -> Evidence | None:
-        evidence = Evidence(
-            tenant_id=memory.tenant_id,
-            id=new_id("ev"),
+        return self._insert_evidence_row(
+            conn,
+            tenant=memory.tenant_id,
             memory_id=memory.id,
+            source=source,
+            now=now,
+        )
+
+    def _insert_evidence_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        memory_id: str,
+        source: Source,
+        now: datetime,
+    ) -> Evidence | None:
+        evidence = Evidence(
+            tenant_id=tenant,
+            id=new_id("ev"),
+            memory_id=memory_id,
             kind=source.kind,
             source_id=source.id,
             quote=source.quote,
@@ -2518,20 +2595,324 @@ class Engram:
         # hits the existing memory instead of creating a second copy.
         return f"ingest:{content_sha256(source_id)[:16]}:{index}:{digest[:16]}"
 
-    def _existing_active_ids(self, tenant: str, hashes: Sequence[str]) -> set[str]:
+    def _existing_active_memories(self, tenant: str, hashes: Sequence[str]) -> dict[str, str]:
         unique = sorted(set(hashes))
         if not unique:
-            return set()
+            return {}
         with self._db.read() as conn:
             rows = conn.execute(
                 """
-                SELECT content_sha256 FROM memories
+                SELECT content_sha256, id FROM memories
                 WHERE tenant_id = ? AND status = 'active'
                   AND content_sha256 IN (SELECT value FROM json_each(?))
+                ORDER BY created_at ASC, id ASC
                 """,
                 (tenant, canonical_json(unique)),
             ).fetchall()
-        return {str(row["content_sha256"]) for row in rows}
+        found: dict[str, str] = {}
+        for row in rows:
+            found.setdefault(str(row["content_sha256"]), str(row["id"]))
+        return found
+
+    @staticmethod
+    def _ingestion_metadata(
+        result: _ChunkExtraction,
+        candidate: ExtractedCandidate,
+        provider: str,
+        model: str,
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            **candidate.metadata,
+            "extractor": provider,
+            "extractor_model": model,
+            "chunk_index": result.chunk.index,
+            "chunk_start": result.chunk.start,
+            "chunk_end": result.chunk.end,
+        }
+        span = locate_quote(candidate.quote, result.chunk.text)
+        if span is not None:
+            metadata["span_start"], metadata["span_end"] = span
+        return metadata
+
+    @staticmethod
+    def _ingestion_source(
+        kind: EvidenceKind,
+        result: _ChunkExtraction,
+        candidate: ExtractedCandidate,
+        trust: TrustLevel | None,
+        metadata: dict[str, Any],
+    ) -> Source:
+        return Source(
+            kind=kind,
+            id=result.source_id,
+            quote=candidate.quote,
+            trust=trust,
+            metadata={
+                "chunk_index": result.chunk.index,
+                "span_start": metadata.get("span_start"),
+                "span_end": metadata.get("span_end"),
+            },
+        )
+
+    def _candidate_writes(
+        self,
+        results: Sequence[_ChunkExtraction],
+        *,
+        kind: EvidenceKind,
+        trust: TrustLevel | None,
+        provider: str,
+        model: str,
+        source_id: str,
+    ) -> list[_CandidateWrite]:
+        writes: list[_CandidateWrite] = []
+        for result in results:
+            for candidate in result.accepted:
+                digest = content_sha256(candidate.content)
+                metadata = self._ingestion_metadata(result, candidate, provider, model)
+                writes.append(
+                    _CandidateWrite(
+                        result=result,
+                        candidate=candidate,
+                        digest=digest,
+                        metadata=metadata,
+                        source=self._ingestion_source(kind, result, candidate, trust, metadata),
+                        idempotency_key=self._ingest_key(source_id, result.chunk.index, digest),
+                    )
+                )
+        return writes
+
+    def _build_memory(
+        self,
+        *,
+        tenant: str,
+        text: str,
+        source: Source,
+        kind: MemoryKind,
+        tags: tuple[str, ...],
+        metadata: dict[str, Any],
+        importance: float,
+        confidence: float,
+        occurred_at: datetime,
+        expires_at: datetime | None,
+        idempotency_key: str | None,
+        now: datetime,
+    ) -> Memory:
+        return Memory(
+            tenant_id=tenant,
+            id=new_id("mem"),
+            kind=kind,
+            content=text,
+            status=MemoryStatus.ACTIVE,
+            tags=tags,
+            metadata=metadata,
+            importance=importance,
+            confidence=confidence,
+            version=1,
+            occurred_at=occurred_at,
+            created_at=now,
+            updated_at=now,
+            expires_at=expires_at,
+            access_count=0,
+            idempotency_key=idempotency_key,
+        )
+
+    def _insert_memory_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        memory: Memory,
+        source: Source,
+        actor: str,
+        now: datetime,
+        digest: str,
+        vector: Sequence[float] | None,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO memories (
+                tenant_id, id, kind, content, content_sha256, tags, tags_text,
+                metadata, status, importance, confidence, version, occurred_at,
+                created_at, updated_at, expires_at, invalidated_at,
+                invalidation_reason, last_accessed_at, access_count, idempotency_key
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            """,
+            (
+                memory.tenant_id,
+                memory.id,
+                memory.kind.value,
+                memory.content,
+                content_sha256(memory.content),
+                canonical_json(list(memory.tags)),
+                " ".join(memory.tags),
+                canonical_json(memory.metadata),
+                memory.status.value,
+                memory.importance,
+                memory.confidence,
+                memory.version,
+                to_db_timestamp(memory.occurred_at),
+                to_db_timestamp(memory.created_at),
+                to_db_timestamp(memory.updated_at),
+                to_db_timestamp(memory.expires_at) if memory.expires_at else None,
+                None,
+                None,
+                None,
+                0,
+                memory.idempotency_key,
+            ),
+        )
+        self._insert_evidence(conn, memory, source, now)
+        self._insert_version(conn, memory, actor=actor, reason="created", created_at=now)
+        self._audit(
+            conn,
+            tenant=memory.tenant_id,
+            action="memory.created",
+            memory_id=memory.id,
+            actor=actor,
+            detail={
+                "kind": memory.kind.value,
+                "content_sha256": content_sha256(memory.content),
+                "source_id": source.id,
+            },
+            created_at=now,
+        )
+        if vector is not None:
+            self._store_embedding(
+                conn,
+                tenant=memory.tenant_id,
+                memory_id=memory.id,
+                content_hash=digest,
+                vector=vector,
+                now=now,
+            )
+
+    def _attach_evidence_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        memory_id: str,
+        source: Source,
+        actor: str,
+        now: datetime,
+    ) -> bool:
+        inserted = self._insert_evidence_row(
+            conn,
+            tenant=tenant,
+            memory_id=memory_id,
+            source=source,
+            now=now,
+        )
+        if inserted is None:
+            return False
+        self._audit(
+            conn,
+            tenant=tenant,
+            action="evidence.attached",
+            memory_id=memory_id,
+            actor=actor,
+            detail={
+                "source_id": source.id,
+                "kind": source.kind.value,
+                "trust": source.effective_trust,
+                "quote_sha256": content_sha256(source.quote),
+            },
+            created_at=now,
+        )
+        return True
+
+    def _persist_candidate(
+        self,
+        *,
+        tenant: str,
+        write: _CandidateWrite,
+        vector: Sequence[float] | None,
+        actor: str,
+    ) -> tuple[str, bool, bool]:
+        now = utc_now()
+        with self._db.write() as conn:
+            return self._persist_candidate_in_conn(
+                conn,
+                tenant=tenant,
+                write=write,
+                vector=vector,
+                actor=actor,
+                now=now,
+            )
+
+    def _persist_candidate_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        write: _CandidateWrite,
+        vector: Sequence[float] | None,
+        actor: str,
+        now: datetime,
+    ) -> tuple[str, bool, bool]:
+        """Store a candidate or attach its evidence to an existing memory.
+
+        Returns ``(memory_id, stored, evidence_added)``. The duplicate check runs
+        inside the write transaction, so two concurrent ingestions of the same
+        content cannot both insert a row.
+        """
+        duplicate = conn.execute(
+            """
+            SELECT id FROM memories
+            WHERE tenant_id = ? AND status = 'active' AND content_sha256 = ?
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+            """,
+            (tenant, write.digest),
+        ).fetchone()
+        if duplicate is not None:
+            memory_id = str(duplicate["id"])
+            added = self._attach_evidence_in_conn(
+                conn,
+                tenant=tenant,
+                memory_id=memory_id,
+                source=write.source,
+                actor=actor,
+                now=now,
+            )
+            return memory_id, False, added
+
+        existing_key = conn.execute(
+            "SELECT id, content_sha256 FROM memories WHERE tenant_id = ? AND idempotency_key = ?",
+            (tenant, write.idempotency_key),
+        ).fetchone()
+        if existing_key is not None:
+            if str(existing_key["content_sha256"]) != write.digest:
+                raise IdempotencyConflictError(
+                    f"idempotency key {write.idempotency_key!r} was used for different content"
+                )
+            return str(existing_key["id"]), False, False
+
+        memory = self._build_memory(
+            tenant=tenant,
+            text=write.candidate.content,
+            source=write.source,
+            kind=write.candidate.kind,
+            tags=write.candidate.tags,
+            metadata=write.metadata,
+            importance=0.5,
+            confidence=write.candidate.confidence,
+            occurred_at=write.source.observed_at.astimezone(UTC),
+            expires_at=None,
+            idempotency_key=write.idempotency_key,
+            now=now,
+        )
+        self._insert_memory_row(
+            conn,
+            memory=memory,
+            source=write.source,
+            actor=actor,
+            now=now,
+            digest=write.digest,
+            vector=vector,
+        )
+        return memory.id, True, False
 
     @staticmethod
     def _embedder_config(value: EmbeddingProvider) -> tuple[str, str, str, int]:
