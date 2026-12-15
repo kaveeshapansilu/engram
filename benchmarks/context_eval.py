@@ -51,6 +51,8 @@ class FixtureMemory:
     tags: tuple[str, ...] = ()
     importance: float = 0.5
     age_days: int = 0
+    valid_from_days_ago: int | None = None
+    valid_to_days_ago: int | None = None
     idempotency_key: str | None = None
 
 
@@ -62,6 +64,7 @@ class FixtureQuery:
     support: tuple[str, ...] = ()
     forbidden: tuple[str, ...] = ()
     note: str = ""
+    split: str = "dev"
 
 
 def _memories() -> list[FixtureMemory]:
@@ -119,6 +122,9 @@ def _memories() -> list[FixtureMemory]:
             "Authentication used long lived tokens before 2024 and that path is retired.",
             tags=("auth", "legacy"),
             importance=0.3,
+            age_days=500,
+            valid_from_days_ago=500,
+            valid_to_days_ago=365,
         ),
         FixtureMemory(
             "legacy-retired",
@@ -230,6 +236,33 @@ def _queries() -> list[FixtureQuery]:
             query="when does the on call rotation start",
             gold=("oncall",),
         ),
+        FixtureQuery(
+            key="holdout-prod-deploy",
+            query="billing production deploy time",
+            gold=("billing-prod",),
+            forbidden=("analytics-db",),
+            split="holdout",
+        ),
+        FixtureQuery(
+            key="holdout-analytics-region",
+            query="analytics database region",
+            gold=("analytics-db",),
+            forbidden=("billing-db",),
+            split="holdout",
+        ),
+        FixtureQuery(
+            key="holdout-oncall-handover",
+            query="on call handover day",
+            gold=("oncall",),
+            split="holdout",
+        ),
+        FixtureQuery(
+            key="holdout-importer-owner",
+            query="importer data owner",
+            gold=("importer-owner",),
+            support=("data-team",),
+            split="holdout",
+        ),
     ]
 
 
@@ -247,6 +280,16 @@ def _seed(engram: Engram) -> dict[str, str]:
     ids: dict[str, str] = {}
     for memory in _memories():
         occurred_at = now - timedelta(days=memory.age_days)
+        valid_from = (
+            now - timedelta(days=memory.valid_from_days_ago)
+            if memory.valid_from_days_ago is not None
+            else None
+        )
+        valid_to = (
+            now - timedelta(days=memory.valid_to_days_ago)
+            if memory.valid_to_days_ago is not None
+            else None
+        )
         created = engram.remember(
             TENANT,
             memory.content,
@@ -255,6 +298,8 @@ def _seed(engram: Engram) -> dict[str, str]:
             tags=memory.tags,
             importance=memory.importance,
             occurred_at=occurred_at,
+            valid_from=valid_from,
+            valid_to=valid_to,
             idempotency_key=memory.idempotency_key,
         )
         ids[memory.key] = created.id
@@ -307,12 +352,17 @@ def _baseline(
 
 
 def _pipeline(
-    engram: Engram, query: str, *, budget: int, counter: CallableTokenCounter
+    engram: Engram,
+    query: str,
+    *,
+    budget: int,
+    counter: CallableTokenCounter,
+    min_relevance: float = 0.0,
 ) -> ContextPackage:
     return engram.assemble_context(
         TENANT,
         query,
-        policy=ContextPolicy(max_tokens=budget),
+        policy=ContextPolicy(max_tokens=budget, min_relevance=min_relevance),
         format=ContextFormat.plain(),
         counter=counter,
         limit=CANDIDATE_LIMIT,
@@ -375,6 +425,10 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+ARMS = ("baseline", "pipeline", "filtered")
+RELEVANCE_FLOOR = 0.5
+
+
 def run(
     *,
     budget: int = BUDGET,
@@ -383,17 +437,38 @@ def run(
     counter = CallableTokenCounter(
         lambda text: len(text.split()), name="estimate:whitespace", exact=False
     )
+    fixtures = _queries()
+    rows: dict[str, list[dict[str, Any]]] = {arm: [] for arm in ARMS}
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "context-eval.db"
         with Engram(path) as engram:
             ids = _seed(engram)
-            baseline_rows: list[dict[str, Any]] = []
-            pipeline_rows: list[dict[str, Any]] = []
-            for fixture in _queries():
+            for fixture in fixtures:
                 baseline = _baseline(engram, fixture.query, budget=budget, counter=counter)
                 pipeline = _pipeline(engram, fixture.query, budget=budget, counter=counter)
-                baseline_rows.append(_measure(baseline, ids=ids, fixture=fixture))
-                pipeline_rows.append(_measure(pipeline, ids=ids, fixture=fixture))
+                filtered = _pipeline(
+                    engram,
+                    fixture.query,
+                    budget=budget,
+                    counter=counter,
+                    min_relevance=RELEVANCE_FLOOR,
+                )
+                rows["baseline"].append(_measure(baseline, ids=ids, fixture=fixture))
+                rows["pipeline"].append(_measure(pipeline, ids=ids, fixture=fixture))
+                rows["filtered"].append(_measure(filtered, ids=ids, fixture=fixture))
+
+    splits = sorted({fixture.split for fixture in fixtures})
+    by_split: dict[str, dict[str, Any]] = {}
+    for split in splits:
+        split_rows = {
+            arm: [
+                row
+                for row, fixture in zip(rows[arm], fixtures, strict=True)
+                if fixture.split == split
+            ]
+            for arm in ARMS
+        }
+        by_split[split] = {arm: _aggregate(split_rows[arm]) for arm in ARMS}
 
     report: dict[str, Any] = {
         "engram_version": __version__,
@@ -404,14 +479,34 @@ def run(
         "exact_counting": counter.exact,
         "budget_tokens": budget,
         "candidate_limit": CANDIDATE_LIMIT,
+        "relevance_floor": RELEVANCE_FLOOR,
         "memories": len(_memories()),
-        "queries": len(_queries()),
-        "baseline": _aggregate(baseline_rows),
-        "pipeline": _aggregate(pipeline_rows),
+        "queries": len(fixtures),
+        "splits": {split: sum(1 for f in fixtures if f.split == split) for split in splits},
+        "by_split": by_split,
     }
+    report.update({arm: _aggregate(rows[arm]) for arm in ARMS})
     if include_rows:
-        report["rows"] = {"baseline": baseline_rows, "pipeline": pipeline_rows}
+        report["rows"] = rows
     return report
+
+
+def _print_table(rows: dict[str, Any], arms: tuple[str, ...] = ARMS) -> None:
+    header = (
+        f"{'arm':<10}{'gold recall':>12}{'precision':>11}{'support':>9}"
+        f"{'forbidden':>10}{'red out':>9}{'deps':>6}{'tokens':>8}"
+    )
+    print(header)
+    print("-" * len(header))
+    for arm in arms:
+        row = rows[arm]
+        support = row["support_recall"]
+        print(
+            f"{arm:<10}{row['gold_recall']:>12.3f}{row['gold_precision']:>11.3f}"
+            f"{(f'{support:.3f}' if support is not None else 'n/a'):>9}"
+            f"{row['forbidden_included']:>10}{row['redundant_excluded']:>9}"
+            f"{row['dependencies']:>6}{row['mean_tokens']:>8.1f}"
+        )
 
 
 def _print_report(report: dict[str, Any]) -> None:
@@ -422,25 +517,17 @@ def _print_report(report: dict[str, Any]) -> None:
         f"(exact={report['exact_counting']})"
     )
     print(
-        f"{report['memories']} memories, {report['queries']} queries, "
-        f"budget {report['budget_tokens']} tokens"
+        f"{report['memories']} memories, {report['queries']} queries "
+        f"({report['splits']}), budget {report['budget_tokens']} tokens, "
+        f"relevance floor {report['relevance_floor']}"
     )
     print()
-    header = (
-        f"{'arm':<10}{'gold recall':>12}{'precision':>11}{'support':>9}"
-        f"{'forbidden':>10}{'red out':>9}{'deps':>6}{'tokens':>8}"
-    )
-    print(header)
-    print("-" * len(header))
-    for arm in ("baseline", "pipeline"):
-        row = report[arm]
-        support = row["support_recall"]
-        print(
-            f"{arm:<10}{row['gold_recall']:>12.3f}{row['gold_precision']:>11.3f}"
-            f"{(f'{support:.3f}' if support is not None else 'n/a'):>9}"
-            f"{row['forbidden_included']:>10}{row['redundant_excluded']:>9}"
-            f"{row['dependencies']:>6}{row['mean_tokens']:>8.1f}"
-        )
+    print("all queries")
+    _print_table(report)
+    for split, arms in report["by_split"].items():
+        print()
+        print(split)
+        _print_table(arms)
 
 
 def main() -> None:
