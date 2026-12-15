@@ -25,6 +25,7 @@ from engram.extraction import (
     ExtractionProvider,
     SentenceExtractionProvider,
 )
+from engram.extraction_http import HttpExtractionProvider
 from engram.models import (
     AuditEvent,
     CandidateRejection,
@@ -73,6 +74,7 @@ __all__ = [
     "ExtractionProvider",
     "ExtractionRequest",
     "HashingEmbeddingProvider",
+    "HttpExtractionProvider",
     "IdempotencyConflictError",
     "IngestionReport",
     "InvalidInputError",
