@@ -6,9 +6,9 @@ GitHub release. The maintainer owns those steps.
 ## Verdict
 
 Not ready to publish. The code and artifacts are in good shape for an alpha
-candidate, but the distribution name collides with an existing PyPI project and
-no real-model evaluation or external security review has been completed. See
-"Blockers" below. Do not tag this as a finished release.
+candidate, but the distribution name collides with an existing PyPI project, the
+real-model evidence is one small local run, and no external security review has
+been completed. See "Blockers" below. Do not tag this as a finished release.
 
 ## Blockers
 
@@ -19,10 +19,11 @@ no real-model evaluation or external security review has been completed. See
    install docs and the release workflow before publishing. `engram-local` and
    `engram-memory-engine` returned 404 at review time; that is not a reservation.
    The import package can stay `engram` regardless of the distribution name.
-2. **No real-model evaluation.** The deterministic suite is reproducible, but
-   retrieval, extraction, reasoning and context quality with a real embedding or
-   language model were not measured. The optional semantic command is documented
-   and not run in CI.
+2. **Real-model evaluation is thin.** A bounded local run exists: extraction,
+   reasoning and context were measured against `mistral:latest` through Ollama.
+   That is one small model on a small fixture. No hosted model, no embedding
+   model from a paid API and no long-horizon benchmark was run. Treat the numbers
+   as a smoke test, not a quality claim.
 3. **No external security review.** The threat model and tests are documented,
    but nobody outside the project has reviewed the HTTP, MCP or SQLite paths.
 
@@ -55,6 +56,7 @@ uv run python benchmarks/context_eval.py
 uv run python benchmarks/retrieval_eval.py --providers lexical,hashing
 uv run python benchmarks/reasoning_eval.py
 uv run python benchmarks/graph_bench.py --sizes 100,500
+uv run python benchmarks/model_eval.py --model mistral:latest   # opt-in, needs Ollama
 ```
 
 - [ ] Working tree is clean and the commit is pushed to `origin/main`

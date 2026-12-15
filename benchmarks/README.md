@@ -74,6 +74,34 @@ repository's default checks. There is no hosted-model evaluation, no paid
 inference and no LoCoMo or LongMemEval result. Treat the deterministic numbers as
 what they are: a regression net, not evidence about a model you have not tested.
 
+`model_eval.py` is the bounded local-model check for extraction, reasoning and
+context. It does not download anything: the model must already be in `ollama
+list`, the endpoint defaults to loopback, and a non-local host needs
+`--allow-remote`. Generation uses temperature 0, seed 0 and a 512-token cap.
+
+```bash
+uv run python benchmarks/model_eval.py --model mistral:latest
+uv run python benchmarks/model_eval.py --model mistral:latest --json > /tmp/model-eval.json
+```
+
+The run on the development machine used `mistral:latest` (7.2B Q4_K_M, digest
+`6577803aa9a0`). It made 16 calls, used 2,688 prompt tokens and 1,042 generated
+tokens, and took 58 seconds.
+
+| section | result |
+| --- | --- |
+| extraction | 6 memories stored from 4 chunks, 0 rejected, 0 chunk errors, mean fact recall 0.875 |
+| reasoning | 4 TP / 2 FP / 0 FN, precision 0.667, recall 1.000, 0 invalid JSON |
+| context | 5/5 answers correct, 0 forbidden values used, 37.2 mean tokens |
+
+Extraction missed "internal identity service" in the third chunk and stored only
+"short lived tokens". The reasoning misses are both paraphrase pairs that the
+model labelled `supersedes`; the candidate filter still selected them, and the
+model invented a temporal argument. Context packages came from the filtered arm
+above. This is one small model on one small fixture. The unlabelled
+`service-off`/`staging` pair was also called a contradiction and is reported but
+excluded from precision and recall.
+
 ## Retrieval quality evaluation
 
 `retrieval_eval.py` is a small, labeled evaluation of retrieval behaviour. It is
@@ -177,13 +205,16 @@ The last run on the development machine, with whitespace token estimates:
 | arm | gold recall | precision | support | forbidden | tokens |
 | --- | --- | --- | --- | --- | --- |
 | baseline | 0.958 | 0.493 | 0.333 | 2 | 66.6 |
-| pipeline | 1.000 | 0.521 | 0.667 | 2 | 71.1 |
-| filtered | 1.000 | 0.736 | 1.000 | 1 | 49.2 |
+| pipeline | 1.000 | 0.521 | 1.000 | 2 | 71.2 |
+| filtered | 1.000 | 0.875 | 1.000 | 0 | 41.0 |
 
-The remaining forbidden inclusion is `analytics-db` on the "billing database
-region" query. Its content lexically matches almost every term, and no score
-threshold separates it from the gold row. That is a retrieval precision problem,
-not a packaging bug; the relevance floor reduces it and costs some context.
+The pipeline discounts a candidate's normalized score by query-term coverage
+(`ContextPolicy.coverage_exponent`, default `0.5`). The `analytics-db` row used
+to ride into the billing-region context on shared words like "the database".
+It now falls below the relevance floor without losing the gold row. Dev and
+holdout rows improved together; the discount was not tuned on holdout. Set the
+exponent to `0.0` to get the old relevance-only ordering.
+
 The holdout rows are reported separately, and the floor was chosen on the dev
 rows before the holdout rows were added.
 

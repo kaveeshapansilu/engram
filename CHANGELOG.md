@@ -69,6 +69,11 @@ packaging. The package and container image are not published.
   command
 - A reproducible evaluation suite in `benchmarks/suite.py`, including
   deterministic capability checks and a context holdout split
+- `benchmarks/model_eval.py`, a bounded local extraction, reasoning and context
+  evaluation against an Ollama endpoint, with no downloads and no non-local host
+  unless `--allow-remote` is passed
+- `ContextPolicy.coverage_exponent`, which discounts a candidate by the fraction
+  of query terms it contains, defaulting to `0.5`; `0.0` disables it
 - `API.md`, `DEPLOYMENT.md`, `THIRD_PARTY.md` and `RELEASE_CHECKLIST.md`
 - Build-only release workflow with clean wheel and sdist install checks
 - `predict_context()` for deterministic predictive recall, with an optional
@@ -118,6 +123,24 @@ packaging. The package and container image are not published.
   instead of failing the whole recall.
 - Vectors whose content hash no longer matches the memory are excluded from the
   semantic candidate list and counted as stale.
+- HTTP recall no longer moves access counters for a read-scope principal.
+  `track_access` is off by default and needs the `write` scope.
+- A 5xx HTTP response returns a generic detail instead of a SQLite or provider
+  message.
+- The HTTP rate-limiter key table is bounded at 10,000 entries and evicts the
+  least recently used key.
+- The MCP `read_memory` tool returns evidence, as its docstring promised.
+- MCP `forget_memory` is no longer annotated idempotent; a repeat call raises
+  `NotFoundError`.
+- Forgetting a memory also hard-deletes summaries derived from its quotes, so
+  `explain` and inactive recall cannot still surface the text.
+- A maintenance hard delete records the content hash in its audit event, matching
+  `forget()`.
+- A backup destination is created with mode `0600` using `O_EXCL`, closing the
+  permission and symlink race.
+- Context packing discounts a result by query-term coverage, dropping the
+  `analytics-db` distractor on the billing-region query without losing the gold
+  row.
 
 ### Known limitations
 
@@ -132,8 +155,8 @@ packaging. The package and container image are not published.
   are marked unverified. No summary quality was evaluated.
 - Context weights and the redundancy threshold are not calibrated. The context
   evaluation is a 17-memory synthetic fixture with a whitespace token estimate.
-  Filtering leaves one lexical distractor on "billing database region"; no
-  threshold separates it from the gold row.
+  The coverage discount removes the known `analytics-db` distractor on the
+  billing-region query, but that is one fixture, not a general calibration.
 - The default token counter is an estimate and can undercount scripts where
   characters are denser than four per token. Pass a real counter when the budget
   matters.
@@ -149,9 +172,9 @@ packaging. The package and container image are not published.
 - The container image is built and smoke-tested locally but not published, and
   it contains only the HTTP service, not the MCP server.
 - The MCP extra tracks the 2.x SDK. Older 1.x clients are not supported.
-- No real-model retrieval, extraction, reasoning or context evaluation was run.
-  The suite is deterministic and offline; the optional semantic command is
-  documented but unmeasured here.
+- Real-model evidence is bounded to one local `mistral:latest` run over four
+  extraction chunks, a reasoning fixture and five context questions. There is no
+  hosted-model, LoCoMo, LongMemEval or multi-session result.
 - No external security review or penetration test has been performed.
 - Package and image publishing is disabled. A PyPI name check is not a
   reservation.

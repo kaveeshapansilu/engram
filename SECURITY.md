@@ -90,7 +90,9 @@ and be less honest.
 ## Deletion
 
 `forget()` hard-deletes the memory, its evidence, its versions and its vectors,
-and invalidates active dependents. The audit event retains ids and a content hash,
+and invalidates active dependents. Summaries that copied its quotes are deleted
+too: invalidating a derived summary would leave the source text readable through
+`explain` or an inactive recall. The audit event retains ids and a content hash,
 not the text. Embedding rows cascade from the tenant-scoped memory key, so a
 deleted memory cannot leave a vector behind through the normal API.
 SQLite runs with `secure_delete=ON`, which zeroes freed page content. The FTS5
@@ -100,7 +102,8 @@ been merged yet may still contain tokenized text until SQLite rewrites them.
 This is not a guarantee of forensic erasure. FTS segments, WAL frames held by
 other processes, filesystem snapshots, backups and SSD wear-leveling are outside
 Engram's control. For regulated deletion, follow your storage provider's
-deletion procedure as well.
+deletion procedure as well. On POSIX, `backup()` creates the snapshot with mode
+`0600`, because a backup is another copy of the same data.
 
 ## SQL and FTS5
 
@@ -195,6 +198,8 @@ tenant header must match or the request is refused; a tenant in the request body
 is rejected by the model. Every route checks a scope, writes and deletes use
 different scopes, and hard deletion also requires `confirm: "DELETE"`. Applying
 a maintenance policy with `allow_hard_delete` requires the `forget` scope.
+Recall tracks access through a write, so `track_access=true` needs the `write`
+scope and is off by default over HTTP.
 
 `ENGRAM_AUTH_FILE` is read once at startup. If it is missing the factory raises
 instead of serving an open database, and there is no default token. Tokens must
@@ -217,7 +222,9 @@ instead of queueing without bound. `ENGRAM_RATE_LIMIT_PER_MINUTE` (default 600)
 and `ENGRAM_RATE_LIMIT_BURST` (default 60) apply a token bucket per authenticated
 principal and return 429 with `Retry-After`. Failed authentication attempts have
 their own bucket per client address, so guessing a token is limited without
-charging a valid caller. Set the rate limit to 0 to disable it. The bucket lives in process memory, so a deployment with N workers allows
+charging a valid caller. Set the rate limit to 0 to disable it. The bucket table
+is capped at 10,000 keys per process and evicts the least recently used one. The
+bucket lives in process memory, so a deployment with N workers allows
 roughly N times the configured rate. That is documented for what it is. If you
 need an exact global limit, put it in the reverse proxy or a shared store; do
 not pretend this dict is one.
@@ -228,9 +235,10 @@ unusable. Both are unauthenticated and expose no tenant data. Responses set
 `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`; there is no CORS
 middleware, because the service is not meant to be called from a browser origin.
 
-Error responses carry the exception type and message for known engine errors and
-never include a traceback or a SQL statement. The service does not log request
-bodies or tokens.
+Error responses carry the exception type and message for a 4xx result. A 5xx
+result returns the type and a generic detail, so a SQLite message or a provider
+URL is not reflected to the caller. Responses never include a traceback or a SQL
+statement. The service does not log request bodies or tokens.
 
 The MCP server is bound to one tenant at launch and has no tenant parameter. It
 exposes read-only recall and context tools, an optional write tool, and an

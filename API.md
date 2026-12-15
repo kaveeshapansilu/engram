@@ -132,8 +132,10 @@ retention window, and is refused for protected memories.
 `assemble_context(tenant, query, *, policy=..., counter=..., format=...)` returns
 a `ContextPackage` with items, text, token use, exclusions and diagnostics. The
 budget is a hard ceiling on rendered text. `ContextPolicy` controls candidate
-count, per-item limits, dependency inclusion, redundancy reduction and
-`min_relevance`.
+count, per-item limits, dependency inclusion, redundancy reduction,
+`min_relevance` and `coverage_exponent`. The coverage discount multiplies a
+candidate's normalized relevance by the fraction of query terms it contains;
+the default `0.5` is a square root, and `0.0` disables it.
 
 `predict_context()` adds task terms and optional provider-suggested queries. The
 provider may only return query strings, bounded by count and length. It cannot
