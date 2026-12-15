@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
 
+from engram import Engram, Source
 from engram.context import (
     CallableTokenCounter,
     ContextCandidate,
@@ -259,3 +261,271 @@ def test_packing_is_deterministic() -> None:
     second = run()
 
     assert context_digest(first) == context_digest(second)
+
+
+def test_assemble_context_packs_recall_with_provenance(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The billing database is in eu-west-1",
+        source=source("billing is eu-west-1"),
+    )
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "billing",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=200),
+    )
+
+    assert len(package.items) == 1
+    assert "eu-west-1" in package.text
+    assert "evidence:" in package.text
+    assert "confidence 1.00" in package.text
+    assert package.exact_counting is True
+    assert package.tokens_used <= 200
+
+
+def test_assemble_context_marks_the_default_counter_as_an_estimate(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember("tenant-a", "Billing is weekly", source=source("billing is weekly"))
+
+    package = engram.assemble_context("tenant-a", "billing")
+
+    assert package.exact_counting is False
+    assert package.estimated_counting is True
+    assert package.counter_name == "estimate:chars-per-token"
+
+
+def test_assemble_context_respects_max_items(engram: Engram, source: Callable[..., Source]) -> None:
+    for word in ("alpha", "beta", "gamma", "delta"):
+        engram.remember(
+            "tenant-a",
+            f"Deploy fact {word}",
+            source=source(f"deploy fact {word}", source_id=f"deploy-{word}"),
+        )
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "deploy",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=400, max_items=2),
+    )
+
+    assert len(package.items) == 2
+    assert package.truncated is True
+    assert {item.reason for item in package.excluded} == {ContextExclusionReason.MAX_ITEMS}
+
+
+def test_assemble_context_drops_redundant_memories(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The deploy runs on friday",
+        source=source("deploy friday", source_id="one"),
+    )
+    engram.remember(
+        "tenant-a",
+        "The deploy runs on friday evening",
+        source=source("deploy friday evening", source_id="two"),
+    )
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "deploy",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=200, redundancy_threshold=0.7),
+    )
+
+    assert len(package.items) == 1
+    assert package.excluded[0].reason is ContextExclusionReason.REDUNDANT
+
+
+def test_assemble_context_adds_active_dependencies_as_support(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    parent = engram.remember(
+        "tenant-a",
+        "The old vendor API is retired",
+        source=source("vendor retired", source_id="parent"),
+    )
+    child = engram.remember(
+        "tenant-a",
+        "The importer still calls the old vendor API every night",
+        source=source("importer calls vendor", source_id="child"),
+    )
+    engram.link("tenant-a", child.id, parent.id, relation="depends_on")
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "importer",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=300, include_dependencies=True),
+    )
+
+    assert [item.memory.id for item in package.items] == [child.id, parent.id]
+    assert package.items[1].role == "dependency"
+    assert package.items[1].dependency_of == child.id
+    assert package.dependency_items == 1
+
+
+def test_dependencies_are_dropped_when_the_budget_is_tight(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    parent = engram.remember(
+        "tenant-a",
+        "The old vendor API is retired and no longer supported by anyone",
+        source=source("vendor retired", source_id="parent"),
+    )
+    child = engram.remember(
+        "tenant-a",
+        "The importer still calls the old vendor API every single night without fail",
+        source=source("importer calls vendor", source_id="child"),
+    )
+    engram.link("tenant-a", child.id, parent.id, relation="depends_on")
+    counter = CallableTokenCounter(_words, name="words")
+
+    full = engram.assemble_context(
+        "tenant-a",
+        "importer",
+        counter=counter,
+        policy=ContextPolicy(max_tokens=400),
+    )
+    assert full.dependency_items == 1
+    tight_budget = max(32, full.tokens_used - 1)
+    tight = engram.assemble_context(
+        "tenant-a",
+        "importer",
+        counter=counter,
+        policy=ContextPolicy(max_tokens=tight_budget),
+    )
+
+    assert tight.dependency_items == 0
+    assert ContextExclusionReason.BUDGET in {item.reason for item in tight.excluded}
+
+
+def test_inactive_dependencies_are_not_pulled_into_context(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    parent = engram.remember(
+        "tenant-a",
+        "The vendor API is retired",
+        source=source("vendor retired", source_id="parent"),
+    )
+    child = engram.remember(
+        "tenant-a",
+        "The importer calls the vendor",
+        source=source("importer calls vendor", source_id="child"),
+    )
+    engram.link("tenant-a", child.id, parent.id, relation="depends_on")
+    engram.invalidate("tenant-a", parent.id, reason="gone", cascade=False)
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "importer",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=300),
+    )
+
+    assert [item.memory.id for item in package.items] == [child.id]
+
+
+def test_context_does_not_move_access_counters(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember("tenant-a", "Billing is weekly", source=source("billing is weekly"))
+
+    engram.assemble_context("tenant-a", "billing")
+
+    assert engram.get("tenant-a", memory.id).access_count == 0
+
+
+def test_context_respects_tenant_isolation(engram: Engram, source: Callable[..., Source]) -> None:
+    engram.remember("tenant-a", "Billing is weekly", source=source("billing is weekly"))
+
+    package = engram.assemble_context("tenant-b", "billing")
+
+    assert package.items == ()
+    assert package.text == ""
+
+
+def test_predict_context_uses_an_optional_provider_for_extra_queries(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The importer runs nightly",
+        source=source("importer nightly", source_id="importer"),
+    )
+    engram.remember(
+        "tenant-a",
+        "Release approval happens on wednesdays",
+        source=source("release approval", source_id="release"),
+    )
+
+    class Provider:
+        def suggest_queries(self, task: str) -> tuple[str, ...]:
+            assert task == "how does the importer work"
+            return ("release approval",)
+
+    baseline = engram.predict_context(
+        "tenant-a",
+        "how does the importer work",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=200, access_weight=0.0),
+    )
+    predicted = engram.predict_context(
+        "tenant-a",
+        "how does the importer work",
+        provider=Provider(),
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=200, access_weight=0.0),
+    )
+
+    assert {item.memory.content for item in baseline.items} == {"The importer runs nightly"}
+    assert {item.memory.content for item in predicted.items} >= {
+        "The importer runs nightly",
+        "Release approval happens on wednesdays",
+    }
+
+
+def test_predict_context_prefers_memories_the_agent_keeps_using(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    used = engram.remember(
+        "tenant-a",
+        "Deploy plan alpha",
+        source=source("deploy alpha", source_id="alpha"),
+    )
+    engram.remember(
+        "tenant-a",
+        "Deploy plan beta",
+        source=source("deploy beta", source_id="beta"),
+    )
+    for _ in range(3):
+        engram.recall("tenant-a", "alpha")
+
+    package = engram.predict_context(
+        "tenant-a",
+        "deploy plan",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=200, access_weight=0.5),
+    )
+
+    assert package.items[0].memory.id == used.id
+
+
+def test_a_bad_prediction_provider_is_rejected(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember("tenant-a", "Billing is weekly", source=source("billing is weekly"))
+
+    class BrokenProvider:
+        def suggest_queries(self, task: str) -> str:
+            return "not a sequence"
+
+    with pytest.raises(InvalidInputError, match="sequence"):
+        engram.predict_context("tenant-a", "billing", provider=BrokenProvider())

@@ -18,6 +18,19 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, cast
 
+from engram.context import (
+    MAX_SUGGESTED_QUERIES,
+    MAX_SUGGESTION_CHARS,
+    ContextCandidate,
+    ContextFormat,
+    ContextPackage,
+    ContextPolicy,
+    ContextPredictionProvider,
+    TokenCounter,
+    pack_context,
+    resolve_counter,
+    score_memory,
+)
 from engram.db import Database
 from engram.embeddings import (
     DEFAULT_RRF_K,
@@ -190,6 +203,8 @@ MAX_ATOMIC_CANDIDATES = 1_000
 MAX_REASONING_MEMORIES = 500
 MAX_REASONING_CANDIDATES = 50
 MAX_MAINTENANCE_MEMORIES = 5_000
+MAX_CONTEXT_DEPENDENCIES = 100
+PREDICTION_RRF_K = 60
 TRUST_RANK: dict[str, int] = {"unknown": 0, "web": 1, "document": 2, "tool": 3, "user": 4}
 
 
@@ -3544,6 +3559,338 @@ class Engram:
             degradation_reason=degradation_reason,
         )
         return RecallResponse(results=results, diagnostics=diagnostics)
+
+    def assemble_context(
+        self,
+        tenant_id: str,
+        query: str,
+        *,
+        policy: ContextPolicy | None = None,
+        format: ContextFormat | None = None,
+        counter: TokenCounter | None = None,
+        limit: int = 50,
+        kinds: Iterable[MemoryKind | str] | None = None,
+        tags: Iterable[str] = (),
+        mode: QueryMode = "any",
+        retrieval: RetrievalStrategy = "hybrid",
+        min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        relevance: RelevancePolicy | None = None,
+        include_inactive: bool = False,
+        include_expired: bool = False,
+        as_of: datetime | None = None,
+        exclude_conflicted: bool = False,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> ContextPackage:
+        """Recall candidates and pack them into a token-budgeted context block.
+
+        The budget applies to the rendered text, including the header, item
+        separators and provenance lines. Items are selected in score order;
+        near-duplicates are dropped and active ``depends_on`` parents are added
+        as supporting context when the budget allows. Every exclusion is
+        recorded with a reason.
+
+        Retrieval never mutates access counters here. If the caller wants the
+        access signal to move, it should use ``recall()`` or update deliberately.
+        """
+        tenant = self._tenant(tenant_id)
+        selected = self._context_policy(policy)
+        selected_format = self._context_format(format)
+        selected_counter = resolve_counter(counter)
+        limit = self._limit(limit, maximum=MAX_RECALL_LIMIT)
+        response = self.recall_with_diagnostics(
+            tenant_id,
+            query,
+            limit=limit,
+            kinds=kinds,
+            tags=tags,
+            mode=mode,
+            retrieval=retrieval,
+            min_similarity=min_similarity,
+            relevance=relevance,
+            include_inactive=include_inactive,
+            include_expired=include_expired,
+            as_of=as_of,
+            exclude_conflicted=exclude_conflicted,
+            since=since,
+            until=until,
+            track_access=False,
+        )
+        now = utc_now()
+        candidates = self._context_candidates_from_results(
+            response.results,
+            relevance={result.memory.id: result.score for result in response.results},
+            policy=selected,
+            now=now,
+        )
+        return self._pack_with_dependencies(
+            tenant=tenant,
+            query=query,
+            candidates=candidates,
+            policy=selected,
+            format=selected_format,
+            counter=selected_counter,
+            now=now,
+        )
+
+    def predict_context(
+        self,
+        tenant_id: str,
+        task: str,
+        *,
+        provider: ContextPredictionProvider | None = None,
+        policy: ContextPolicy | None = None,
+        format: ContextFormat | None = None,
+        counter: TokenCounter | None = None,
+        limit: int = 50,
+        kinds: Iterable[MemoryKind | str] | None = None,
+        tags: Iterable[str] = (),
+        mode: QueryMode = "any",
+        retrieval: RetrievalStrategy = "hybrid",
+        min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        relevance: RelevancePolicy | None = None,
+        include_inactive: bool = False,
+        include_expired: bool = False,
+        as_of: datetime | None = None,
+        exclude_conflicted: bool = False,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> ContextPackage:
+        """Pack context for a task using deterministic predictive recall.
+
+        The task itself is the first query. An optional provider may suggest up
+        to four extra query strings, but it is never required and cannot choose
+        memories. Candidates are fused by reciprocal rank across queries and
+        scored with an access-frequency weight, so a memory the agent keeps
+        using can surface without a model call.
+        """
+        tenant = self._tenant(tenant_id)
+        query_terms(task)
+        selected = self._context_policy(
+            policy if policy is not None else ContextPolicy(access_weight=0.25)
+        )
+        selected_format = self._context_format(format)
+        selected_counter = resolve_counter(counter)
+        limit = self._limit(limit, maximum=MAX_RECALL_LIMIT)
+        queries = self._prediction_queries(task, provider)
+
+        merged_scores: dict[str, float] = {}
+        merged_results: dict[str, RecallResult] = {}
+        for query in queries:
+            response = self.recall_with_diagnostics(
+                tenant_id,
+                query,
+                limit=limit,
+                kinds=kinds,
+                tags=tags,
+                mode=mode,
+                retrieval=retrieval,
+                min_similarity=min_similarity,
+                relevance=relevance,
+                include_inactive=include_inactive,
+                include_expired=include_expired,
+                as_of=as_of,
+                exclude_conflicted=exclude_conflicted,
+                since=since,
+                until=until,
+                track_access=False,
+            )
+            for rank, result in enumerate(response.results):
+                memory_id = result.memory.id
+                merged_scores[memory_id] = merged_scores.get(memory_id, 0.0) + (
+                    1.0 / (PREDICTION_RRF_K + rank)
+                )
+                merged_results.setdefault(memory_id, result)
+
+        results = tuple(merged_results.values())
+        now = utc_now()
+        candidates = self._context_candidates_from_results(
+            results,
+            relevance=merged_scores,
+            policy=selected,
+            now=now,
+        )
+        return self._pack_with_dependencies(
+            tenant=tenant,
+            query=task,
+            candidates=candidates,
+            policy=selected,
+            format=selected_format,
+            counter=selected_counter,
+            now=now,
+        )
+
+    def _context_candidates_from_results(
+        self,
+        results: Sequence[RecallResult],
+        *,
+        relevance: dict[str, float],
+        policy: ContextPolicy,
+        now: datetime,
+    ) -> list[ContextCandidate]:
+        max_relevance = max(relevance.values(), default=0.0)
+        return [
+            ContextCandidate(
+                memory=result.memory,
+                score=score_memory(
+                    result.memory,
+                    relevance_raw=relevance.get(result.memory.id, 0.0),
+                    max_relevance=max_relevance,
+                    evidence=result.evidence,
+                    policy=policy,
+                    now=now,
+                ),
+                evidence=result.evidence,
+            )
+            for result in results
+        ]
+
+    def _pack_with_dependencies(
+        self,
+        *,
+        tenant: str,
+        query: str,
+        candidates: list[ContextCandidate],
+        policy: ContextPolicy,
+        format: ContextFormat,
+        counter: TokenCounter,
+        now: datetime,
+    ) -> ContextPackage:
+        package = pack_context(
+            tenant_id=tenant,
+            query=query,
+            candidates=candidates,
+            policy=policy,
+            format=format,
+            counter=counter,
+        )
+        if not policy.include_dependencies or policy.dependency_depth <= 0:
+            return package
+        if not package.items:
+            return package
+        dependencies = self._context_dependencies(
+            tenant,
+            [item.memory.id for item in package.items],
+            depth=policy.dependency_depth,
+            now=now,
+        )
+        known = {candidate.memory.id for candidate in candidates}
+        dependencies = [
+            (memory, parent_id) for memory, parent_id in dependencies if memory.id not in known
+        ]
+        if not dependencies:
+            return package
+        with self._db.read() as conn:
+            evidence_map = self._evidence_map(
+                conn, tenant, [memory.id for memory, _ in dependencies]
+            )
+        dependency_candidates = [
+            ContextCandidate(
+                memory=memory,
+                score=score_memory(
+                    memory,
+                    relevance_raw=0.0,
+                    max_relevance=1.0,
+                    evidence=evidence_map.get(memory.id, ()),
+                    policy=policy,
+                    now=now,
+                ),
+                evidence=evidence_map.get(memory.id, ()),
+                role="dependency",
+                dependency_of=parent_id,
+            )
+            for memory, parent_id in dependencies
+        ]
+        return pack_context(
+            tenant_id=tenant,
+            query=query,
+            candidates=[*candidates, *dependency_candidates],
+            policy=policy,
+            format=format,
+            counter=counter,
+        )
+
+    def _context_dependencies(
+        self,
+        tenant: str,
+        roots: list[str],
+        *,
+        depth: int,
+        now: datetime,
+    ) -> list[tuple[Memory, str]]:
+        seen = set(roots)
+        frontier = list(dict.fromkeys(roots))
+        found: list[tuple[Memory, str]] = []
+        with self._db.read() as conn:
+            for _ in range(depth):
+                if not frontier or len(found) >= MAX_CONTEXT_DEPENDENCIES:
+                    break
+                placeholders = ",".join("?" for _ in frontier)
+                rows = conn.execute(
+                    f"""
+                    SELECT m.*, l.from_id AS parent_id
+                    FROM memory_links AS l
+                    JOIN memories AS m
+                      ON m.tenant_id = l.tenant_id AND m.id = l.to_id
+                    WHERE l.tenant_id = ? AND l.relation = 'depends_on'
+                      AND l.from_id IN ({placeholders})
+                      AND m.status = 'active'
+                      AND (m.expires_at IS NULL OR m.expires_at > ?)
+                    ORDER BY l.from_id ASC, m.id ASC
+                    """,  # noqa: S608 - placeholders are generated, ids are bound
+                    (tenant, *frontier, to_db_timestamp(now)),
+                ).fetchall()
+                next_frontier: list[str] = []
+                for row in rows:
+                    memory = self._memory_from_row(row)
+                    if memory.id in seen:
+                        continue
+                    seen.add(memory.id)
+                    found.append((memory, str(row["parent_id"])))
+                    next_frontier.append(memory.id)
+                    if len(found) >= MAX_CONTEXT_DEPENDENCIES:
+                        break
+                frontier = next_frontier
+        return found
+
+    @staticmethod
+    def _prediction_queries(
+        task: str, provider: ContextPredictionProvider | None
+    ) -> tuple[str, ...]:
+        queries = [task]
+        if provider is None:
+            return tuple(queries)
+        if not isinstance(provider, ContextPredictionProvider):
+            raise InvalidInputError("provider must implement suggest_queries(task)")
+        suggestions = provider.suggest_queries(task)
+        if isinstance(suggestions, str) or not isinstance(suggestions, Sequence):
+            raise InvalidInputError("provider suggestions must be a sequence of strings")
+        for index, suggestion in enumerate(suggestions):
+            if index >= MAX_SUGGESTED_QUERIES:
+                break
+            if not isinstance(suggestion, str):
+                raise InvalidInputError("provider suggestions must be strings")
+            if len(suggestion) > MAX_SUGGESTION_CHARS:
+                raise InvalidInputError("provider suggestion is too long")
+            query_terms(suggestion)
+            queries.append(suggestion)
+        return tuple(queries)
+
+    @staticmethod
+    def _context_policy(value: ContextPolicy | None) -> ContextPolicy:
+        if value is None:
+            return ContextPolicy()
+        if not isinstance(value, ContextPolicy):
+            raise InvalidInputError("policy must be a ContextPolicy")
+        return value
+
+    @staticmethod
+    def _context_format(value: ContextFormat | None) -> ContextFormat:
+        if value is None:
+            return ContextFormat()
+        if not isinstance(value, ContextFormat):
+            raise InvalidInputError("format must be a ContextFormat")
+        return value
 
     def evidence(self, tenant_id: str, memory_id: str) -> tuple[Evidence, ...]:
         tenant = self._tenant(tenant_id)
