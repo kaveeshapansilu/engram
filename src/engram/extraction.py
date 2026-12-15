@@ -51,6 +51,7 @@ RESERVED_METADATA = frozenset(
         "chunk_end",
         "span_start",
         "span_end",
+        "trust",
     }
 )
 

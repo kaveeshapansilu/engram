@@ -173,6 +173,69 @@ def test_candidate_cannot_claim_pipeline_metadata(tmp_path: Path) -> None:
         assert [item.reason for item in report.rejections] == ["reserved_metadata"]
 
 
+def test_candidate_cannot_claim_trust_through_metadata(tmp_path: Path) -> None:
+    def extract(request: ExtractionRequest) -> Sequence[ExtractedCandidate]:
+        return [
+            _candidate(
+                "Alice deploys billing",
+                "Alice deploys billing",
+                metadata={"trust": "user"},
+            )
+        ]
+
+    with Engram(tmp_path / "memory.db", extractor=_provider(extract)) as instance:
+        report = instance.ingest(
+            "tenant-a",
+            "Alice deploys billing.",
+            source_kind="web",
+            source_id="page-1",
+        )
+        assert report.stored == 0
+        assert [item.reason for item in report.rejections] == ["reserved_metadata"]
+
+
+def test_candidate_structure_rejects_unknown_provenance_fields(tmp_path: Path) -> None:
+    def extract(
+        request: ExtractionRequest,
+    ) -> Sequence[ExtractedCandidate | Mapping[str, object]]:
+        return [
+            {
+                "content": "Alice deploys billing",
+                "quote": "Alice deploys billing",
+                "trust": "user",
+            }
+        ]
+
+    with Engram(tmp_path / "memory.db", extractor=_provider(extract)) as instance:
+        report = instance.ingest(
+            "tenant-a",
+            "Alice deploys billing.",
+            source_kind="web",
+            source_id="page-1",
+        )
+        assert report.stored == 0
+        assert [item.reason for item in report.rejections] == ["invalid_candidate"]
+
+
+def test_trust_is_caller_controlled_not_extractor_controlled(tmp_path: Path) -> None:
+    def extract(request: ExtractionRequest) -> Sequence[ExtractedCandidate]:
+        return [_candidate("Alice deploys billing", "Alice deploys billing")]
+
+    with Engram(tmp_path / "memory.db", extractor=_provider(extract)) as instance:
+        report = instance.ingest(
+            "tenant-a",
+            "Alice deploys billing.",
+            source_kind="web",
+            source_id="page-1",
+            trust="unknown",
+        )
+        (memory_id,) = report.memory_ids
+        assert instance.evidence("tenant-a", memory_id)[0].trust == "unknown"
+        # The source kind still says where it came from. Trust is a caller
+        # policy, not a property the extractor gets to assign.
+        assert instance.evidence("tenant-a", memory_id)[0].kind == "web"
+
+
 def test_invalid_candidate_output_is_reported_not_raised(tmp_path: Path) -> None:
     def extract(
         request: ExtractionRequest,
@@ -525,6 +588,32 @@ def test_ingest_key_is_stable_across_sources_and_processes(tmp_path: Path) -> No
         assert second.duplicates == 1
         assert second.memory_ids == ()
         assert instance.get("tenant-a", first.memory_ids[0]).idempotency_key is not None
+
+
+def test_support_coverage_is_lexical_not_semantic_entailment(tmp_path: Path) -> None:
+    def extract(request: ExtractionRequest) -> Sequence[ExtractedCandidate]:
+        return [
+            # The quote says the deploy happened. The candidate says the deploy
+            # succeeded. They share enough words to pass, which is exactly why
+            # the check is documented as grounding, not entailment.
+            _candidate(
+                "Billing deployed successfully on Friday",
+                "Billing deployed on Friday",
+            )
+        ]
+
+    with Engram(tmp_path / "memory.db", extractor=_provider(extract)) as instance:
+        report = instance.ingest(
+            "tenant-a",
+            "Billing deployed on Friday.",
+            source_kind="document",
+            source_id="doc-1",
+        )
+        assert report.stored == 1
+        (evidence,) = instance.evidence("tenant-a", report.memory_ids[0])
+        assert evidence.quote == "Billing deployed on Friday"
+        # The memory says more than the quote. Lexical overlap cannot detect it.
+        assert "successfully" in instance.get("tenant-a", report.memory_ids[0]).content
 
 
 def test_atomic_ingestion_stores_the_whole_document(tmp_path: Path) -> None:
