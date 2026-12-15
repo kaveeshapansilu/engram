@@ -93,7 +93,7 @@ def test_state_persists_across_reopen(tmp_path, source: Callable[..., Source]) -
         assert loaded.version == 2
         assert len(second.evidence("tenant-a", memory.id)) == 1
         assert [version.version for version in second.history("tenant-a", memory.id)] == [1, 2]
-        assert second.schema_version == 5
+        assert second.schema_version == 6
     finally:
         second.close()
 
@@ -389,7 +389,7 @@ def test_source_is_required(engram: Engram) -> None:
 def test_schema_version_and_migration_record(engram: Engram) -> None:
     import sqlite3
 
-    assert engram.schema_version == 5
+    assert engram.schema_version == 6
     conn = sqlite3.connect(engram.path)
     try:
         rows = conn.execute(
@@ -403,6 +403,7 @@ def test_schema_version_and_migration_record(engram: Engram) -> None:
         (3, "embedding_identity"),
         (4, "source_trust"),
         (5, "temporal_validity"),
+        (6, "reasoning_proposals"),
     ]
 
 

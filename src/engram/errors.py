@@ -27,6 +27,10 @@ class ExtractionError(EngramError):
     """An extraction provider failed or returned unusable output."""
 
 
+class ReasoningError(EngramError):
+    """A reasoning provider failed or returned a decision that cannot be trusted."""
+
+
 class NotFoundError(EngramError):
     """The requested memory does not exist in this tenant."""
 

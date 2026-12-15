@@ -67,6 +67,10 @@ from engram.models import (
     MemoryStats,
     MemoryStatus,
     MemoryVersion,
+    ProposalApplication,
+    ReasoningProposal,
+    ReasoningProposalStatus,
+    ReasoningReport,
     RecallDiagnostics,
     RecallResponse,
     RecallResult,
@@ -93,6 +97,17 @@ from engram.models import (
     validate_reason,
     validate_source_id,
     validate_tenant_id,
+)
+from engram.reasoning import (
+    ContradictionCandidate,
+    ReasoningDecision,
+    ReasoningProvider,
+    ReasoningRequest,
+    candidate_idempotency_key,
+    generate_candidates,
+    snapshot_with_evidence,
+    validate_decision,
+    validate_provider_config,
 )
 from engram.retrieval import (
     QueryMode,
@@ -156,6 +171,9 @@ class _CandidateWrite:
 TRUST_LEVELS = frozenset({"user", "tool", "web", "document", "unknown"})
 MAX_EXTRACTION_CANDIDATES = 100
 MAX_ATOMIC_CANDIDATES = 1_000
+MAX_REASONING_MEMORIES = 500
+MAX_REASONING_CANDIDATES = 50
+TRUST_RANK: dict[str, int] = {"unknown": 0, "web": 1, "document": 2, "tool": 3, "user": 4}
 
 
 class _RevisionRace(Exception):
@@ -176,6 +194,7 @@ class Engram:
         busy_timeout_ms: int = 5_000,
         embedder: EmbeddingProvider | None = None,
         extractor: ExtractionProvider | None = None,
+        reasoner: ReasoningProvider | None = None,
     ) -> None:
         self._embed_lock = RLock()
         self._embedder = embedder
@@ -195,6 +214,11 @@ class Engram:
         self._extraction_model: str | None = None
         if extractor is not None:
             self._extraction_provider, self._extraction_model = self._extractor_config(extractor)
+        self._reasoner = reasoner
+        self._reasoning_provider: str | None = None
+        self._reasoning_model: str | None = None
+        if reasoner is not None:
+            self._reasoning_provider, self._reasoning_model = validate_provider_config(reasoner)
         self._db = Database(path, busy_timeout_ms=busy_timeout_ms)
 
     @property
@@ -225,6 +249,14 @@ class Engram:
     @property
     def extraction_model(self) -> str | None:
         return self._extraction_model
+
+    @property
+    def reasoning_provider(self) -> str | None:
+        return self._reasoning_provider
+
+    @property
+    def reasoning_model(self) -> str | None:
+        return self._reasoning_model
 
     def close(self) -> None:
         self._db.close()
@@ -1300,6 +1332,542 @@ class Engram:
             )
 
     # ------------------------------------------------------------------
+    # Reasoning proposals
+    # ------------------------------------------------------------------
+
+    def generate_reasoning_proposals(
+        self,
+        tenant_id: str,
+        *,
+        provider: ReasoningProvider | None = None,
+        limit: int = MAX_REASONING_MEMORIES,
+        max_candidates: int = MAX_REASONING_CANDIDATES,
+        actor: str = "api",
+    ) -> ReasoningReport:
+        """Generate reviewable proposals for suspicious memory pairs.
+
+        Candidate generation and provider calls happen outside any write
+        transaction. The write at the end only stores proposals, and it refuses
+        to store a proposal whose snapshot moved before the insert. Nothing is
+        resolved here. ``apply_proposal()`` is the separate, explicit step.
+        """
+        tenant = self._tenant(tenant_id)
+        actor = self._actor(actor)
+        selected = provider if provider is not None else self._reasoner
+        if selected is None:
+            raise InvalidStateError("no reasoning provider is configured")
+        provider_name, model = validate_provider_config(selected)
+        limit = self._limit(limit, maximum=MAX_REASONING_MEMORIES)
+        if (
+            not isinstance(max_candidates, int)
+            or isinstance(max_candidates, bool)
+            or not 1 <= max_candidates <= MAX_REASONING_CANDIDATES
+        ):
+            raise InvalidInputError(
+                f"max_candidates must be between 1 and {MAX_REASONING_CANDIDATES}"
+            )
+
+        with self._db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE tenant_id = ? AND status = 'active' AND kind = 'semantic'
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (tenant, limit),
+            ).fetchall()
+            memories = [self._memory_from_row(row) for row in rows]
+            evidence = self._evidence_map(conn, tenant, [memory.id for memory in memories])
+
+        candidates = generate_candidates(memories, max_candidates=max_candidates)
+        by_id = {memory.id: memory for memory in memories}
+        decisions: list[tuple[ContradictionCandidate, ReasoningDecision]] = []
+        errors: list[str] = []
+        for candidate in candidates:
+            left_memory = by_id[candidate.left.id]
+            right_memory = by_id[candidate.right.id]
+            enriched = candidate.model_copy(
+                update={
+                    "left": snapshot_with_evidence(left_memory, evidence.get(left_memory.id, ())),
+                    "right": snapshot_with_evidence(
+                        right_memory, evidence.get(right_memory.id, ())
+                    ),
+                }
+            )
+            request = ReasoningRequest(
+                tenant_id=tenant,
+                left=enriched.left,
+                right=enriched.right,
+                candidate_reasons=enriched.reasons,
+            )
+            try:
+                decision = validate_decision(request, selected.propose(request))
+            except Exception as exc:
+                # Do not put provider output, prompts or quotes in the error.
+                errors.append(f"{enriched.left.id}/{enriched.right.id}: {type(exc).__name__}")
+                continue
+            decisions.append((enriched, decision))
+
+        now = utc_now()
+        proposals: list[ReasoningProposal] = []
+        duplicates = 0
+        skipped = 0
+        with self._db.write() as conn:
+            for candidate, decision in decisions:
+                left_row = self._fetch_memory_row(conn, tenant, candidate.left.id)
+                right_row = self._fetch_memory_row(conn, tenant, candidate.right.id)
+                if left_row is None or right_row is None:
+                    skipped += 1
+                    continue
+                left_memory = self._memory_from_row(left_row)
+                right_memory = self._memory_from_row(right_row)
+                if (
+                    left_memory.status is not MemoryStatus.ACTIVE
+                    or right_memory.status is not MemoryStatus.ACTIVE
+                    or left_memory.version != candidate.left.version
+                    or right_memory.version != candidate.right.version
+                ):
+                    skipped += 1
+                    continue
+                key = candidate_idempotency_key(
+                    tenant_id=tenant,
+                    provider=provider_name,
+                    model=model,
+                    candidate=candidate,
+                    decision=decision,
+                    left_version=left_memory.version,
+                    right_version=right_memory.version,
+                )
+                existing = conn.execute(
+                    """
+                    SELECT id FROM reasoning_proposals
+                    WHERE tenant_id = ? AND idempotency_key = ?
+                    """,
+                    (tenant, key),
+                ).fetchone()
+                if existing is not None:
+                    duplicates += 1
+                    continue
+                proposal = ReasoningProposal(
+                    tenant_id=tenant,
+                    id=new_id("prop"),
+                    left_id=left_memory.id,
+                    right_id=right_memory.id,
+                    verdict=decision.verdict,
+                    winner_id=decision.winner_id,
+                    loser_id=decision.loser_id,
+                    confidence=decision.confidence,
+                    rationale=decision.rationale,
+                    provider=provider_name,
+                    model=model,
+                    status=ReasoningProposalStatus.PENDING,
+                    base_version_left=left_memory.version,
+                    base_version_right=right_memory.version,
+                    idempotency_key=key,
+                    actor=actor,
+                    detail={
+                        "candidate_score": candidate.score,
+                        "shared_terms": list(candidate.shared_terms),
+                        "differing_terms": list(candidate.differing_terms),
+                        "reasons": list(candidate.reasons),
+                    },
+                    created_at=now,
+                    updated_at=now,
+                )
+                self._insert_proposal_row(conn, proposal)
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="reasoning.proposed",
+                    memory_id=proposal.left_id,
+                    actor=actor,
+                    detail={
+                        "proposal_id": proposal.id,
+                        "right_id": proposal.right_id,
+                        "verdict": proposal.verdict,
+                        "winner_id": proposal.winner_id,
+                        "confidence": proposal.confidence,
+                    },
+                    created_at=now,
+                )
+                proposals.append(proposal)
+
+        return ReasoningReport(
+            tenant_id=tenant,
+            provider=provider_name,
+            model=model,
+            memories_scanned=len(memories),
+            candidates=len(candidates),
+            proposed=len(proposals),
+            duplicates=duplicates,
+            skipped=skipped,
+            errors=tuple(errors),
+            proposals=tuple(proposals),
+        )
+
+    def proposals(
+        self,
+        tenant_id: str,
+        *,
+        status: ReasoningProposalStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[ReasoningProposal]:
+        tenant = self._tenant(tenant_id)
+        limit = self._limit(limit, maximum=500)
+        status_value: str | None = None
+        if status is not None:
+            try:
+                status_value = ReasoningProposalStatus(status).value
+            except ValueError as exc:
+                raise InvalidInputError(f"unknown proposal status: {status!r}") from exc
+        clause = "" if status_value is None else "AND status = ?"
+        params: list[Any] = [tenant]
+        if status_value is not None:
+            params.append(status_value)
+        params.append(limit)
+        with self._db.read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM reasoning_proposals
+                WHERE tenant_id = ? {clause}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,  # noqa: S608 - clause is a fixed internal string
+                params,
+            ).fetchall()
+        return [self._proposal_from_row(row) for row in rows]
+
+    def get_proposal(self, tenant_id: str, proposal_id: str) -> ReasoningProposal:
+        tenant = self._tenant(tenant_id)
+        proposal_id = self._memory_id(proposal_id)
+        with self._db.read() as conn:
+            row = self._fetch_proposal_row(conn, tenant, proposal_id)
+            if row is None:
+                raise NotFoundError(f"proposal {proposal_id!r} does not exist in tenant {tenant!r}")
+            return self._proposal_from_row(row)
+
+    def apply_proposal(
+        self,
+        tenant_id: str,
+        proposal_id: str,
+        *,
+        actor: str = "api",
+    ) -> ProposalApplication:
+        """Apply a pending proposal in one transaction.
+
+        A stale proposal is marked stale and rejected. Applying an applied
+        proposal is a no-op. A proposal that would supersede with weaker support,
+        or with an earlier validity start, stays pending and raises.
+        """
+        tenant = self._tenant(tenant_id)
+        proposal_id = self._memory_id(proposal_id)
+        actor = self._actor(actor)
+        now = utc_now()
+        stale = False
+        with self._db.write() as conn:
+            row = self._fetch_proposal_row(conn, tenant, proposal_id)
+            if row is None:
+                raise NotFoundError(f"proposal {proposal_id!r} does not exist in tenant {tenant!r}")
+            proposal = self._proposal_from_row(row)
+            if proposal.status is ReasoningProposalStatus.APPLIED:
+                return ProposalApplication(proposal=proposal)
+            if proposal.status is ReasoningProposalStatus.REJECTED:
+                raise InvalidStateError("a rejected proposal cannot be applied")
+            if proposal.status is ReasoningProposalStatus.STALE:
+                raise ConflictError("a stale proposal cannot be applied")
+
+            left_row = self._fetch_memory_row(conn, tenant, proposal.left_id)
+            right_row = self._fetch_memory_row(conn, tenant, proposal.right_id)
+            if (
+                left_row is None
+                or right_row is None
+                or self._memory_from_row(left_row).version != proposal.base_version_left
+                or self._memory_from_row(right_row).version != proposal.base_version_right
+            ):
+                updated = proposal.model_copy(
+                    update={
+                        "status": ReasoningProposalStatus.STALE,
+                        "updated_at": now,
+                        "detail": {
+                            **proposal.detail,
+                            "stale_reason": "a memory version changed after the proposal",
+                        },
+                    }
+                )
+                self._update_proposal_row(conn, updated)
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="reasoning.stale",
+                    memory_id=proposal.left_id,
+                    actor=actor,
+                    detail={"proposal_id": proposal.id},
+                    created_at=now,
+                )
+                stale = True
+                application = ProposalApplication(proposal=updated)
+            else:
+                left = self._memory_from_row(left_row)
+                right = self._memory_from_row(right_row)
+                resolution, contradiction_created, affected = self._apply_decision_in_conn(
+                    conn,
+                    tenant=tenant,
+                    proposal=proposal,
+                    left=left,
+                    right=right,
+                    actor=actor,
+                    now=now,
+                )
+                updated = proposal.model_copy(
+                    update={
+                        "status": ReasoningProposalStatus.APPLIED,
+                        "updated_at": now,
+                        "applied_at": now,
+                    }
+                )
+                self._update_proposal_row(conn, updated)
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="reasoning.applied",
+                    memory_id=proposal.left_id,
+                    actor=actor,
+                    detail={
+                        "proposal_id": proposal.id,
+                        "verdict": proposal.verdict,
+                        "winner_id": proposal.winner_id,
+                        "affected_ids": list(affected),
+                    },
+                    created_at=now,
+                )
+                application = ProposalApplication(
+                    proposal=updated,
+                    resolution=resolution,
+                    contradiction_created=contradiction_created,
+                    affected_ids=tuple(affected),
+                )
+        if stale:
+            raise ConflictError(
+                "proposal is stale; one of the memories changed after it was generated"
+            )
+        return application
+
+    def reject_proposal(
+        self,
+        tenant_id: str,
+        proposal_id: str,
+        *,
+        reason: str = "rejected",
+        actor: str = "api",
+    ) -> ReasoningProposal:
+        tenant = self._tenant(tenant_id)
+        proposal_id = self._memory_id(proposal_id)
+        reason = self._reason(reason)
+        actor = self._actor(actor)
+        now = utc_now()
+        with self._db.write() as conn:
+            row = self._fetch_proposal_row(conn, tenant, proposal_id)
+            if row is None:
+                raise NotFoundError(f"proposal {proposal_id!r} does not exist in tenant {tenant!r}")
+            proposal = self._proposal_from_row(row)
+            if proposal.status is ReasoningProposalStatus.REJECTED:
+                return proposal
+            if proposal.status is not ReasoningProposalStatus.PENDING:
+                raise InvalidStateError(f"a {proposal.status.value} proposal cannot be rejected")
+            updated = proposal.model_copy(
+                update={
+                    "status": ReasoningProposalStatus.REJECTED,
+                    "updated_at": now,
+                    "rejected_at": now,
+                    "detail": {**proposal.detail, "rejection_reason": reason},
+                }
+            )
+            self._update_proposal_row(conn, updated)
+            self._audit(
+                conn,
+                tenant=tenant,
+                action="reasoning.rejected",
+                memory_id=proposal.left_id,
+                actor=actor,
+                detail={"proposal_id": proposal.id, "reason": reason},
+                created_at=now,
+            )
+        return updated
+
+    def _apply_decision_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        proposal: ReasoningProposal,
+        left: Memory,
+        right: Memory,
+        actor: str,
+        now: datetime,
+    ) -> tuple[Resolution | None, bool, list[str]]:
+        if proposal.verdict == "consistent" or proposal.verdict == "insufficient_evidence":
+            return None, False, []
+
+        if proposal.verdict == "contradicts":
+            if left.status is not MemoryStatus.ACTIVE or right.status is not MemoryStatus.ACTIVE:
+                raise InvalidStateError("both sides must be active to record a contradiction")
+            first, second = sorted((left.id, right.id))
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO memory_links
+                    (tenant_id, from_id, to_id, relation, created_by, created_at)
+                VALUES (?, ?, ?, 'contradicts', ?, ?)
+                """,
+                (tenant, first, second, actor, to_db_timestamp(now)),
+            )
+            return None, cursor.rowcount == 1, [first, second]
+
+        if proposal.verdict != "supersedes":
+            raise InvalidStateError(f"unknown proposal verdict: {proposal.verdict!r}")
+        if proposal.winner_id is None or proposal.loser_id is None:
+            raise InvalidStateError("a supersession proposal needs a winner and a loser")
+        winner = left if left.id == proposal.winner_id else right
+        loser = left if left.id == proposal.loser_id else right
+        if winner.id != proposal.winner_id or loser.id != proposal.loser_id:
+            raise InvalidStateError("the proposal does not name the supplied pair")
+        if winner.status is not MemoryStatus.ACTIVE or loser.status is not MemoryStatus.ACTIVE:
+            raise InvalidStateError("both sides must be active to apply a supersession")
+        if winner.valid_from < loser.valid_from:
+            raise InvalidStateError(
+                "the proposed winner starts earlier than the memory it would replace"
+            )
+        if self._support_profile(conn, tenant, winner.id) < self._support_profile(
+            conn, tenant, loser.id
+        ):
+            raise InvalidStateError(
+                "the proposed winner is not at least as well supported as the loser"
+            )
+        retired, invalidated = self._apply_supersession(
+            conn,
+            tenant=tenant,
+            winner_id=winner.id,
+            loser_id=loser.id,
+            reason=f"reasoning proposal {proposal.id}: {proposal.rationale}",
+            actor=actor,
+            now=now,
+            cascade=True,
+        )
+        return (
+            Resolution(
+                winner=winner,
+                loser=retired,
+                invalidated_ids=(loser.id, *invalidated),
+            ),
+            False,
+            [loser.id, *invalidated],
+        )
+
+    def _support_profile(
+        self, conn: sqlite3.Connection, tenant: str, memory_id: str
+    ) -> tuple[int, int]:
+        rows = conn.execute(
+            """
+            SELECT trust FROM evidence
+            WHERE tenant_id = ? AND memory_id = ?
+            """,
+            (tenant, memory_id),
+        ).fetchall()
+        if not rows:
+            return (0, 0)
+        best = max(TRUST_RANK.get(str(row["trust"]), 0) for row in rows)
+        return (best, len(rows))
+
+    def _insert_proposal_row(self, conn: sqlite3.Connection, proposal: ReasoningProposal) -> None:
+        conn.execute(
+            """
+            INSERT INTO reasoning_proposals (
+                tenant_id, id, left_id, right_id, verdict, winner_id, loser_id,
+                confidence, rationale, provider, model, status, base_version_left,
+                base_version_right, idempotency_key, actor, detail, created_at,
+                updated_at, applied_at, rejected_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                proposal.tenant_id,
+                proposal.id,
+                proposal.left_id,
+                proposal.right_id,
+                proposal.verdict,
+                proposal.winner_id,
+                proposal.loser_id,
+                proposal.confidence,
+                proposal.rationale,
+                proposal.provider,
+                proposal.model,
+                proposal.status.value,
+                proposal.base_version_left,
+                proposal.base_version_right,
+                proposal.idempotency_key,
+                proposal.actor,
+                canonical_json(proposal.detail),
+                to_db_timestamp(proposal.created_at),
+                to_db_timestamp(proposal.updated_at),
+                to_db_timestamp(proposal.applied_at) if proposal.applied_at else None,
+                to_db_timestamp(proposal.rejected_at) if proposal.rejected_at else None,
+            ),
+        )
+
+    def _update_proposal_row(self, conn: sqlite3.Connection, proposal: ReasoningProposal) -> None:
+        conn.execute(
+            """
+            UPDATE reasoning_proposals
+            SET status = ?, detail = ?, updated_at = ?, applied_at = ?, rejected_at = ?
+            WHERE tenant_id = ? AND id = ?
+            """,
+            (
+                proposal.status.value,
+                canonical_json(proposal.detail),
+                to_db_timestamp(proposal.updated_at),
+                to_db_timestamp(proposal.applied_at) if proposal.applied_at else None,
+                to_db_timestamp(proposal.rejected_at) if proposal.rejected_at else None,
+                proposal.tenant_id,
+                proposal.id,
+            ),
+        )
+
+    def _fetch_proposal_row(
+        self, conn: sqlite3.Connection, tenant: str, proposal_id: str
+    ) -> sqlite3.Row | None:
+        return cast(
+            sqlite3.Row | None,
+            conn.execute(
+                "SELECT * FROM reasoning_proposals WHERE tenant_id = ? AND id = ?",
+                (tenant, proposal_id),
+            ).fetchone(),
+        )
+
+    def _proposal_from_row(self, row: sqlite3.Row) -> ReasoningProposal:
+        return ReasoningProposal(
+            tenant_id=str(row["tenant_id"]),
+            id=str(row["id"]),
+            left_id=str(row["left_id"]),
+            right_id=str(row["right_id"]),
+            verdict=cast(Any, str(row["verdict"])),
+            winner_id=cast(str | None, row["winner_id"]),
+            loser_id=cast(str | None, row["loser_id"]),
+            confidence=float(row["confidence"]),
+            rationale=str(row["rationale"]),
+            provider=str(row["provider"]),
+            model=str(row["model"]),
+            status=ReasoningProposalStatus(str(row["status"])),
+            base_version_left=int(row["base_version_left"]),
+            base_version_right=int(row["base_version_right"]),
+            idempotency_key=str(row["idempotency_key"]),
+            actor=str(row["actor"]),
+            detail=cast(dict[str, Any], json.loads(str(row["detail"]))),
+            created_at=from_db_timestamp(str(row["created_at"])),
+            updated_at=from_db_timestamp(str(row["updated_at"])),
+            applied_at=self._optional_timestamp(row["applied_at"]),
+            rejected_at=self._optional_timestamp(row["rejected_at"]),
+        )
+
+    # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
 
@@ -1795,7 +2363,15 @@ class Engram:
                 """,
                 (tenant,),
             ).fetchone()["count"]
+            proposal_rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS count FROM reasoning_proposals
+                WHERE tenant_id = ? GROUP BY status
+                """,
+                (tenant,),
+            ).fetchall()
 
+        proposal_statuses = {str(row["status"]): int(row["count"]) for row in proposal_rows}
         statuses = {str(row["status"]): int(row["count"]) for row in status_rows}
         by_kind = {kind.value: 0 for kind in MemoryKind}
         by_kind.update({str(row["kind"]): int(row["count"]) for row in kind_rows})
@@ -1808,6 +2384,8 @@ class Engram:
             evidence=int(evidence_count),
             dependencies=int(dependency_count),
             unresolved_contradictions=int(contradiction_count),
+            pending_proposals=proposal_statuses.get(ReasoningProposalStatus.PENDING.value, 0),
+            stale_proposals=proposal_statuses.get(ReasoningProposalStatus.STALE.value, 0),
         )
 
     # ------------------------------------------------------------------

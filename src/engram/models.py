@@ -574,6 +574,8 @@ class MemoryStats(BaseModel):
     evidence: int
     dependencies: int
     unresolved_contradictions: int
+    pending_proposals: int = 0
+    stale_proposals: int = 0
 
 
 class ExtractedCandidate(BaseModel):
@@ -675,3 +677,80 @@ class IngestionReport(BaseModel):
     def ok(self) -> bool:
         """False when a chunk failed. Individual rejections are not failures."""
         return not self.chunk_errors
+
+
+class ReasoningProposalStatus(StrEnum):
+    PENDING = "pending"
+    APPLIED = "applied"
+    REJECTED = "rejected"
+    STALE = "stale"
+
+
+class ReasoningProposal(BaseModel):
+    """A reviewable decision about a pair of memories.
+
+    The proposal stores the versions it was generated from. Applying it is
+    refused when either side moved, so a decision about old content cannot
+    silently write against new content.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    id: str
+    left_id: str
+    right_id: str
+    verdict: Literal["contradicts", "supersedes", "consistent", "insufficient_evidence"]
+    winner_id: str | None = None
+    loser_id: str | None = None
+    confidence: float = Field(ge=0.0, le=1.0)
+    rationale: str
+    provider: str
+    model: str
+    status: ReasoningProposalStatus
+    base_version_left: int = Field(ge=1)
+    base_version_right: int = Field(ge=1)
+    idempotency_key: str
+    actor: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    applied_at: AwareDatetime | None = None
+    rejected_at: AwareDatetime | None = None
+
+    @field_validator("detail")
+    @classmethod
+    def _validate_detail(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return normalize_metadata(value)
+
+
+class ReasoningReport(BaseModel):
+    """What one proposal-generation run did, including provider failures."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    provider: str
+    model: str
+    memories_scanned: int
+    candidates: int
+    proposed: int
+    duplicates: int
+    skipped: int = 0
+    errors: tuple[str, ...] = ()
+    proposals: tuple[ReasoningProposal, ...] = ()
+
+
+class ProposalApplication(BaseModel):
+    """The outcome of applying a proposal.
+
+    Applying an already-applied proposal is idempotent and returns the stored
+    proposal with no new resolution.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    proposal: ReasoningProposal
+    resolution: Resolution | None = None
+    contradiction_created: bool = False
+    affected_ids: tuple[str, ...] = ()
