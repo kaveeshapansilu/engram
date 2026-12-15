@@ -127,6 +127,9 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
     derived and unverified.
 16. Context packing never exceeds the rendered token budget, counts the framing
     it emits, and says whether the counter was exact or an estimate.
+17. A network-facing adapter takes the tenant from the authenticated principal,
+    never from caller-supplied content. Destructive tools are opt-in and
+    annotated.
 
 ## Transactions and concurrency
 
@@ -442,6 +445,32 @@ rank. The provider cannot supply ids or content.
 
 Context assembly is read-only. It does not mutate access counters, create
 summaries or call an embedding model beyond whatever recall itself needs.
+
+## Adapters
+
+The CLI, HTTP service and MCP server are adapters over the same engine. None of
+them reimplement storage, scoring or transaction rules. That keeps the
+invariants in one place and makes the transport a deployment choice.
+
+The CLI trusts `--tenant`. It runs as the invoking OS user with that user's file
+permissions, the same way `sqlite3` or `psql` does. The HTTP service cannot work
+that way: it resolves the tenant from the authenticated principal, refuses a
+mismatched tenant header, and its request models forbid unknown fields so a body
+cannot smuggle one in. Scopes are checked per route. Destructive deletes are a
+separate scope and a separate confirmation string, and applying a maintenance
+policy that allows hard delete requires that scope again.
+
+The MCP server is configured with one tenant and exposes a fixed tool list. The
+tools accept content, queries and ids, never a tenant or a path. Read tools are
+annotated read-only. The delete tool is annotated destructive and is not
+registered unless the operator asks for it. The server has no tool for merging,
+maintenance or linking, because those are decisions an operator should make with
+full context, not something a model should trigger mid-conversation.
+
+FastAPI and the MCP SDK are optional extras. Importing `engram` does not import
+either, and a clean base install still stores, recalls and packs context. The
+service fails closed: the HTTP factory raises if `ENGRAM_AUTH_FILE` is missing,
+and the image ships no default token.
 
 ## Security boundaries
 

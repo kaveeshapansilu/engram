@@ -65,6 +65,17 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - `ContextPolicy`, `ContextFormat`, `ContextPackage` and per-candidate
   `ContextExclusion` reasons
 - `benchmarks/context_eval.py`, comparing packing with a retrieval-only arm
+- `engram` CLI for remember, recall, get, explain, stats, health, maintenance,
+  context and predict, with JSON output
+- Optional `server` extra: an authenticated FastAPI service whose tenant comes
+  from the bearer principal, with scopes, bounded requests and structured errors
+- Optional `mcp` extra: `engram-mcp`, bound to one tenant, with read tools
+  always on, writes on by default, and hard delete behind `--allow-forget` plus
+  `confirm="DELETE"`
+- Offline examples for the Python API, the HTTP client, MCP configuration and an
+  auth file
+- A minimal non-root `Dockerfile` and `.dockerignore`, plus a check that the base
+  install imports neither FastAPI nor the MCP SDK
 
 ### Changed
 
@@ -115,6 +126,13 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - Packing re-renders the block for every candidate so the hard budget includes
   framing, which is quadratic in the selected item count. The item ceiling bounds
   the damage.
+- The HTTP service uses a static bearer token table. There is no rotation,
+  revocation, user database or OAuth flow, and one token maps to one tenant.
+- The 256 KB request limit trusts `Content-Length`. A chunked body is not
+  measured, so a reverse proxy should enforce its own limit.
+- The container image is built and smoke-tested locally but not published, and
+  it contains only the HTTP service, not the MCP server.
+- The MCP extra tracks the 2.x SDK. Older 1.x clients are not supported.
 
 ## 0.2.0 - 2026-12-15
 

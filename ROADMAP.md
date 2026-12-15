@@ -226,7 +226,7 @@ not enforce a hard exclusion.
 Not done, and not claimed: model-specific tokenization, calibrated weights,
 compression or abstractive summaries, and evaluation on a real agent transcript.
 
-## M6: Developer ecosystem
+## M6: Developer ecosystem (done)
 
 - Public Python API polish, FastAPI service with authentication and tenant
   resolution, MCP server, and a CLI for operations and inspection.
@@ -234,9 +234,22 @@ compression or abstractive summaries, and evaluation on a real agent transcript.
   groups. The default install stays offline and lightweight.
 - Narrow MCP tools with explicit safeguards for destructive operations.
 
-Acceptance: caller-supplied tenant identity is never trusted without
-authorization, network inputs are bounded, and documented examples run against a
-clean install.
+Landed: the `engram` CLI; `engram.api` with a static bearer authenticator,
+principal-derived tenants, per-route scopes, request bounds and structured
+errors; `engram.mcp_server` and `engram-mcp` with one-tenant binding, read tools,
+opt-in writes and an opt-in destructive delete; `server` and `mcp` extras;
+offline examples; and a non-root container image.
+
+Acceptance: the service resolves the tenant from the authenticated principal and
+refuses a mismatched header or a tenant in the body; bodies over 256 KB are
+refused when declared; destructive operations need a scope and a confirmation;
+and the wheel installs and runs with only Pydantic and SQLite. The image starts
+only with an auth file, answers `/healthz`, returns 401 without a token and 200
+with one.
+
+Not done: token rotation or a user database, OAuth, rate limiting, TLS
+termination, a published image or package, and MCP resources or prompts. The MCP
+extra targets the 2.x SDK only.
 
 ## Not planned
 

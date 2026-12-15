@@ -112,7 +112,8 @@ accounts or external services on the project's behalf.
 ## Current state
 
 The foundation engine, M1 hybrid retrieval, M2 evidence-backed extraction and
-ingestion, M3 temporal and reasoning layers, M4 maintenance, and M5 context
-packing are implemented and tested. A server, MCP and a dashboard are not. The
-vector scan is exact and intentionally unindexed. Check `ROADMAP.md` before
+ingestion, M3 temporal and reasoning layers, M4 maintenance, M5 context packing,
+and M6 interfaces (CLI, HTTP service, MCP server, examples, container) are
+implemented and tested. A dashboard is not. The vector scan is exact and
+intentionally unindexed. Check `ROADMAP.md` before
 starting work and update this file only when the invariants change.

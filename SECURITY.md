@@ -184,6 +184,42 @@ Prediction providers may only return query strings. They cannot choose ids, read
 rows or bypass scoring, and their suggestions are bounded in count and length.
 No context method calls a model on its own.
 
+## Network adapters
+
+The engine makes no network calls. The HTTP and MCP adapters only exist when
+their extras are installed, and they are the only code that listens on a socket.
+
+The HTTP service authenticates a bearer token against a static table using
+`hmac.compare_digest`. The tenant comes from that principal. A caller-supplied
+tenant header must match or the request is refused; a tenant in the request body
+is rejected by the model. Every route checks a scope, writes and deletes use
+different scopes, and hard deletion also requires `confirm: "DELETE"`. Applying
+a maintenance policy with `allow_hard_delete` requires the `forget` scope.
+
+`ENGRAM_AUTH_FILE` is read once at startup. If it is missing the factory raises
+instead of serving an open database, and there is no default token. Tokens must
+be at least 16 characters; the tool does not generate or rotate them. Put a real
+identity provider in front of the service if you need rotation, revocation or
+per-user accounts. The static table is for single-tenant and local deployments.
+
+Limits are deliberately crude: request bodies over 256 KB are refused when the
+`Content-Length` header declares them, recall is capped at 50 results, the
+context budget at 200,000 tokens and the candidate count at 100. A chunked
+request without a declared length is not measured, so a reverse proxy should
+enforce a body limit as well. Responses set `Cache-Control: no-store` and
+`X-Content-Type-Options: nosniff`; there is no CORS middleware, because the
+service is not meant to be called from a browser origin.
+
+Error responses carry the exception type and message for known engine errors and
+never include a traceback or a SQL statement. The service does not log request
+bodies or tokens.
+
+The MCP server is bound to one tenant at launch and has no tenant parameter. It
+exposes read-only recall and context tools, an optional write tool, and an
+optional delete tool that requires an explicit confirmation string. It cannot
+merge, apply maintenance or link memories. Use `--read-only` unless the agent
+genuinely needs to write.
+
 ## Secrets
 
 The core does not read environment variables for credentials and does not make

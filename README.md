@@ -45,12 +45,16 @@ Working now:
 - Explicit contradiction records and resolution
 - TTL-expiring working memory
 - A small Python API
+- Opt-in maintenance: expiry, archive, exact-duplicate merge, extractive summaries
+- Hard-budget context packing with pluggable token counting
+- A local operator CLI
+- An authenticated HTTP service and a narrow MCP server, both optional extras
+- Offline examples and a minimal container image
 
-Not here yet: consolidation, background maintenance, token budgeting, a server,
-MCP, a dashboard, Postgres or pgvector. The interfaces are not pretending
-otherwise. Engram ships no hosted embedding provider, no model client and
-downloads no model weights. Reasoning decisions are proposed, never applied
-silently.
+Not here yet: a dashboard, Postgres or pgvector, a TypeScript SDK, hosted
+embedding or model providers, and background scheduling. Engram makes no
+network call on its own and downloads no model weights. Reasoning decisions are
+proposed, never applied silently.
 
 ## Requirements
 
@@ -67,6 +71,17 @@ The package is not published yet. Install from a checkout:
 uv sync
 uv run python -c "import engram; print(engram.__version__)"
 ```
+
+The base install is the engine, Pydantic and SQLite. The HTTP service and MCP
+are extras, so a library user does not pull in a web stack:
+
+```bash
+uv sync --extra server   # FastAPI and uvicorn
+uv sync --extra mcp      # the MCP SDK
+```
+
+That installs two entry points: `engram` for local operations and `engram-mcp`
+for an MCP client. See `examples/` for runnable code.
 
 ## Quickstart
 
@@ -507,6 +522,65 @@ context = engram.predict_context("user:alice", "prepare the importer handover")
 Neither method calls a model or writes to the store. Context assembly does not
 increment access counters; use `recall()` when you want that signal to move.
 
+## Interfaces
+
+The Python API is the source of truth. The other interfaces are adapters, and
+they are optional installs.
+
+### CLI
+
+`engram` opens one SQLite file and runs one command. It is a local operator
+tool: `--tenant` is trusted because the command runs with your OS permissions.
+
+```bash
+engram --db ./memory.db --tenant user:alice remember \
+  "Billing deploys on Fridays" --source-id chat-1
+engram --db ./memory.db --tenant user:alice recall "billing deploy"
+engram --db ./memory.db --tenant user:alice context "billing deploy" --budget 400
+engram --db ./memory.db --tenant user:alice maintenance --archive-after-days 90
+engram --db ./memory.db --tenant user:alice maintenance --archive-after-days 90 --apply
+```
+
+Add `--json` for machine-readable output. Maintenance is a dry run unless you
+pass `--apply`.
+
+### HTTP service
+
+```bash
+uv sync --extra server
+ENGRAM_DB=./memory.db ENGRAM_AUTH_FILE=./auth.json \
+  uv run uvicorn --factory engram.api:create_app_from_env --port 8000
+```
+
+The caller sends `Authorization: Bearer <token>`. The service resolves the
+tenant from that token and ignores any tenant in the body; a mismatched
+`X-Engram-Tenant` header is a 403. Scopes are `read`, `write`, `maintain` and
+`forget`. Hard deletion needs `confirm: "DELETE"` and the `forget` scope, and an
+applied maintenance policy with hard delete needs it too. Errors are returned as
+`{"error": "...", "detail": "..."}`, not tracebacks.
+
+Routes: `GET /healthz`, `GET /v1/stats`, `GET /v1/health`, `POST /v1/memories`,
+`GET /v1/memories/{id}`, `GET /v1/memories/{id}/explain`,
+`POST /v1/memories/{id}/forget`, `POST /v1/recall`, `POST /v1/context`,
+`POST /v1/predict`, `POST /v1/maintenance`. Request bodies are bounded and
+declared bodies over 256 KB are refused.
+
+### MCP
+
+```bash
+uv sync --extra mcp
+engram-mcp --db ./memory.db --tenant user:alice --read-only
+```
+
+The server is bound to one tenant and exposes `recall_memory`, `read_memory`,
+`assemble_context` and `memory_health`. `remember_memory` requires writes to be
+enabled, which is the default. `forget_memory` is hidden unless you pass
+`--allow-forget`, is annotated destructive, and requires `confirm="DELETE"`. A
+model cannot choose a tenant, open another database or run maintenance.
+
+`examples/mcp_config.json` is a client config template. `examples/README.md`
+covers the container image and the HTTP client example.
+
 ## Core ideas
 
 **Evidence first.** `remember()` requires a `Source` containing the exact quote
@@ -592,6 +666,9 @@ database.
 | `ingest(tenant, text, ...)` | Extract, validate and store candidates with provenance |
 | `stats(tenant)` | Counts by status and kind |
 
+The engine is the whole API. The CLI, HTTP routes and MCP tools are thin adapters
+over these methods.
+
 All mutating methods run in a single SQLite transaction. `revise()` accepts
 `expected_version` for optimistic concurrency. `recall()` excludes expired and
 inactive memories by default. Vector scans are exact and tenant-scoped; there is
@@ -609,6 +686,7 @@ uv run python benchmarks/bench.py --count 1000 --queries 100
 uv run python benchmarks/retrieval_eval.py --providers lexical,hashing
 uv run python benchmarks/reasoning_eval.py
 uv run python benchmarks/graph_bench.py --sizes 100,500,1000
+uv run python benchmarks/context_eval.py
 ```
 
 The design decisions and their tradeoffs live in
