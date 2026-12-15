@@ -27,6 +27,17 @@ from engram.extraction import (
     SentenceExtractionProvider,
 )
 from engram.extraction_http import HttpExtractionProvider
+from engram.maintenance import (
+    MaintenanceAction,
+    MaintenanceApplication,
+    MaintenanceItem,
+    MaintenanceProposal,
+    MaintenanceProposalStatus,
+    MaintenanceReport,
+    MemoryAssessment,
+    MemoryHealth,
+    RetentionPolicy,
+)
 from engram.models import (
     AuditEvent,
     CandidateRejection,
@@ -107,8 +118,16 @@ __all__ = [
     "InvalidQueryError",
     "InvalidStateError",
     "LinkRelation",
+    "MaintenanceAction",
+    "MaintenanceApplication",
+    "MaintenanceItem",
+    "MaintenanceProposal",
+    "MaintenanceProposalStatus",
+    "MaintenanceReport",
     "Memory",
+    "MemoryAssessment",
     "MemoryExplanation",
+    "MemoryHealth",
     "MemoryKind",
     "MemoryLink",
     "MemoryPatch",
@@ -131,6 +150,7 @@ __all__ = [
     "RecallResult",
     "RelevancePolicy",
     "Resolution",
+    "RetentionPolicy",
     "RetrievalStrategy",
     "SentenceExtractionProvider",
     "SentenceTransformerEmbeddingProvider",

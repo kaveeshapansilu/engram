@@ -13,7 +13,7 @@ import math
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
 from typing import Any, cast
@@ -49,6 +49,16 @@ from engram.extraction import (
     locate_quote,
     normalize_source_text,
     validate_candidates,
+)
+from engram.maintenance import (
+    MaintenanceAction,
+    MaintenanceApplication,
+    MaintenanceItem,
+    MaintenanceProposal,
+    MaintenanceProposalStatus,
+    MaintenanceReport,
+    RetentionPolicy,
+    maintenance_idempotency_key,
 )
 from engram.models import (
     AuditEvent,
@@ -175,6 +185,7 @@ MAX_EXTRACTION_CANDIDATES = 100
 MAX_ATOMIC_CANDIDATES = 1_000
 MAX_REASONING_MEMORIES = 500
 MAX_REASONING_CANDIDATES = 50
+MAX_MAINTENANCE_MEMORIES = 5_000
 TRUST_RANK: dict[str, int] = {"unknown": 0, "web": 1, "document": 2, "tool": 3, "user": 4}
 
 
@@ -1723,6 +1734,455 @@ class Engram:
             )
         return updated
 
+    def generate_maintenance_proposals(
+        self,
+        tenant_id: str,
+        *,
+        policy: RetentionPolicy | None = None,
+        dry_run: bool = False,
+        actor: str = "api",
+    ) -> MaintenanceReport:
+        """Generate reviewable maintenance items. Nothing changes unless applied."""
+        tenant = self._tenant(tenant_id)
+        selected = policy if policy is not None else RetentionPolicy()
+        if not isinstance(selected, RetentionPolicy):
+            raise InvalidInputError("policy must be a RetentionPolicy")
+        if not isinstance(dry_run, bool):
+            raise InvalidInputError("dry_run must be a boolean")
+        actor = self._actor(actor)
+        now = utc_now()
+        grace = timedelta(days=selected.expiry_grace_days)
+
+        with self._db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE tenant_id = ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (tenant, MAX_MAINTENANCE_MEMORIES),
+            ).fetchall()
+            memories = [self._memory_from_row(row) for row in rows]
+            states = {
+                memory.id: self._memory_state_digest(conn, tenant, memory.id) for memory in memories
+            }
+
+        items: list[MaintenanceItem] = []
+        protected = 0
+        for memory in memories:
+            if memory.status is MemoryStatus.ACTIVE:
+                if memory.expires_at is not None and memory.expires_at <= now - grace:
+                    items.append(
+                        MaintenanceItem(
+                            action=MaintenanceAction.EXPIRE,
+                            memory_ids=(memory.id,),
+                            reason="expired",
+                            detail={"expires_at": to_db_timestamp(memory.expires_at)},
+                        )
+                    )
+                    continue
+                if selected.archive_after_days is not None:
+                    anchor = memory.last_accessed_at or memory.occurred_at
+                    if anchor <= now - timedelta(days=selected.archive_after_days):
+                        is_protected, _ = selected.protection(memory)
+                        if is_protected:
+                            protected += 1
+                        else:
+                            items.append(
+                                MaintenanceItem(
+                                    action=MaintenanceAction.ARCHIVE,
+                                    memory_ids=(memory.id,),
+                                    reason="not accessed recently",
+                                    detail={
+                                        "age_days": round(
+                                            (now - anchor).total_seconds() / 86_400.0, 3
+                                        ),
+                                        "half_life_days": selected.freshness_half_life_days,
+                                    },
+                                )
+                            )
+            elif (
+                memory.status is MemoryStatus.INVALIDATED
+                and selected.allow_hard_delete
+                and selected.forget_after_days is not None
+            ):
+                anchor = memory.invalidated_at or memory.updated_at
+                if anchor <= now - timedelta(days=selected.forget_after_days):
+                    is_protected, _ = selected.protection(memory)
+                    if is_protected:
+                        protected += 1
+                    else:
+                        items.append(
+                            MaintenanceItem(
+                                action=MaintenanceAction.FORGET,
+                                memory_ids=(memory.id,),
+                                reason="retired and past the forget window",
+                                detail={
+                                    "protect_importance": selected.protect_importance,
+                                    "protect_kinds": [
+                                        kind.value for kind in selected.protect_kinds
+                                    ],
+                                    "protect_tags": list(selected.protect_tags),
+                                },
+                            )
+                        )
+        items = items[: selected.max_actions]
+        if dry_run:
+            return MaintenanceReport(
+                tenant_id=tenant,
+                dry_run=True,
+                generated=len(items),
+                duplicates=0,
+                skipped=0,
+                protected=protected,
+                items=tuple(items),
+            )
+
+        proposals: list[MaintenanceProposal] = []
+        duplicates = 0
+        skipped = 0
+        with self._db.write() as conn:
+            for item in items:
+                base_states: dict[str, str] = {}
+                moved = False
+                for memory_id in item.memory_ids:
+                    row = self._fetch_memory_row(conn, tenant, memory_id)
+                    if row is None:
+                        moved = True
+                        break
+                    current = self._memory_from_row(row)
+                    base_states[memory_id] = self._memory_state_digest(conn, tenant, memory_id)
+                    if base_states[memory_id] != states.get(memory_id):
+                        moved = True
+                    if item.action in {
+                        MaintenanceAction.EXPIRE,
+                        MaintenanceAction.ARCHIVE,
+                    } and (current.status is not MemoryStatus.ACTIVE):
+                        moved = True
+                    if item.action is MaintenanceAction.FORGET and (
+                        current.status is not MemoryStatus.INVALIDATED
+                    ):
+                        moved = True
+                    if moved:
+                        break
+                if moved:
+                    skipped += 1
+                    continue
+                key = maintenance_idempotency_key(
+                    tenant_id=tenant,
+                    action=item.action,
+                    memory_ids=item.memory_ids,
+                    base_states=base_states,
+                )
+                existing = conn.execute(
+                    """
+                    SELECT id FROM maintenance_proposals
+                    WHERE tenant_id = ? AND idempotency_key = ?
+                    """,
+                    (tenant, key),
+                ).fetchone()
+                if existing is not None:
+                    duplicates += 1
+                    continue
+                proposal = MaintenanceProposal(
+                    tenant_id=tenant,
+                    id=new_id("maint"),
+                    action=item.action,
+                    status=MaintenanceProposalStatus.PENDING,
+                    memory_ids=item.memory_ids,
+                    reason=item.reason,
+                    idempotency_key=key,
+                    base_states=base_states,
+                    detail=item.detail,
+                    created_at=now,
+                    updated_at=now,
+                )
+                self._insert_maintenance_row(conn, proposal)
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="maintenance.proposed",
+                    memory_id=item.memory_ids[0],
+                    actor=actor,
+                    detail={
+                        "proposal_id": proposal.id,
+                        "action": item.action.value,
+                        "memory_ids": list(item.memory_ids),
+                    },
+                    created_at=now,
+                )
+                proposals.append(proposal)
+
+        return MaintenanceReport(
+            tenant_id=tenant,
+            dry_run=False,
+            generated=len(items),
+            duplicates=duplicates,
+            skipped=skipped,
+            protected=protected,
+            items=tuple(items),
+            proposals=tuple(proposals),
+        )
+
+    def apply_maintenance_proposal(
+        self,
+        tenant_id: str,
+        proposal_id: str,
+        *,
+        actor: str = "api",
+    ) -> MaintenanceApplication:
+        """Apply one maintenance item in a single transaction."""
+        tenant = self._tenant(tenant_id)
+        proposal_id = self._memory_id(proposal_id)
+        actor = self._actor(actor)
+        now = utc_now()
+        stale = False
+        with self._db.write() as conn:
+            row = self._fetch_maintenance_row(conn, tenant, proposal_id)
+            if row is None:
+                raise NotFoundError(
+                    f"maintenance proposal {proposal_id!r} does not exist in tenant {tenant!r}"
+                )
+            proposal = self._maintenance_from_row(row)
+            if proposal.status is MaintenanceProposalStatus.APPLIED:
+                return MaintenanceApplication(proposal=proposal)
+            if proposal.status is MaintenanceProposalStatus.REJECTED:
+                raise InvalidStateError("a rejected maintenance proposal cannot be applied")
+            if proposal.status is MaintenanceProposalStatus.STALE:
+                raise ConflictError("a stale maintenance proposal cannot be applied")
+
+            moved = False
+            for memory_id, digest in proposal.base_states.items():
+                if (
+                    self._fetch_memory_row(conn, tenant, memory_id) is None
+                    or self._memory_state_digest(conn, tenant, memory_id) != digest
+                ):
+                    moved = True
+                    break
+            if moved:
+                updated = proposal.model_copy(
+                    update={
+                        "status": MaintenanceProposalStatus.STALE,
+                        "updated_at": now,
+                        "detail": {
+                            **proposal.detail,
+                            "stale_reason": "a memory changed after the proposal",
+                        },
+                    }
+                )
+                self._update_maintenance_row(conn, updated)
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="maintenance.stale",
+                    memory_id=proposal.memory_ids[0],
+                    actor=actor,
+                    detail={"proposal_id": proposal.id},
+                    created_at=now,
+                )
+                stale = True
+                application = MaintenanceApplication(proposal=updated)
+            else:
+                applied = self._apply_maintenance_in_conn(
+                    conn,
+                    tenant=tenant,
+                    proposal=proposal,
+                    actor=actor,
+                    now=now,
+                )
+                updated = proposal.model_copy(
+                    update={
+                        "status": MaintenanceProposalStatus.APPLIED,
+                        "updated_at": now,
+                        "applied_at": now,
+                    }
+                )
+                self._update_maintenance_row(conn, updated)
+                self._audit(
+                    conn,
+                    tenant=tenant,
+                    action="maintenance.applied",
+                    memory_id=proposal.memory_ids[0],
+                    actor=actor,
+                    detail={
+                        "proposal_id": proposal.id,
+                        "action": proposal.action.value,
+                        "memory_ids": list(proposal.memory_ids),
+                    },
+                    created_at=now,
+                )
+                application = MaintenanceApplication(
+                    proposal=updated,
+                    invalidated_ids=applied.invalidated_ids,
+                    merged_ids=applied.merged_ids,
+                    created_id=applied.created_id,
+                )
+        if stale:
+            raise ConflictError(
+                "maintenance proposal is stale; a memory changed after it was generated"
+            )
+        return application
+
+    def reject_maintenance_proposal(
+        self,
+        tenant_id: str,
+        proposal_id: str,
+        *,
+        reason: str = "rejected",
+        actor: str = "api",
+    ) -> MaintenanceProposal:
+        tenant = self._tenant(tenant_id)
+        proposal_id = self._memory_id(proposal_id)
+        reason = self._reason(reason)
+        actor = self._actor(actor)
+        now = utc_now()
+        with self._db.write() as conn:
+            row = self._fetch_maintenance_row(conn, tenant, proposal_id)
+            if row is None:
+                raise NotFoundError(
+                    f"maintenance proposal {proposal_id!r} does not exist in tenant {tenant!r}"
+                )
+            proposal = self._maintenance_from_row(row)
+            if proposal.status is MaintenanceProposalStatus.REJECTED:
+                return proposal
+            if proposal.status is not MaintenanceProposalStatus.PENDING:
+                raise InvalidStateError(
+                    f"a {proposal.status.value} maintenance proposal cannot be rejected"
+                )
+            updated = proposal.model_copy(
+                update={
+                    "status": MaintenanceProposalStatus.REJECTED,
+                    "updated_at": now,
+                    "rejected_at": now,
+                    "detail": {**proposal.detail, "rejection_reason": reason},
+                }
+            )
+            self._update_maintenance_row(conn, updated)
+            self._audit(
+                conn,
+                tenant=tenant,
+                action="maintenance.rejected",
+                memory_id=proposal.memory_ids[0],
+                actor=actor,
+                detail={"proposal_id": proposal.id, "reason": reason},
+                created_at=now,
+            )
+        return updated
+
+    def maintenance_proposals(
+        self,
+        tenant_id: str,
+        *,
+        status: MaintenanceProposalStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[MaintenanceProposal]:
+        tenant = self._tenant(tenant_id)
+        limit = self._limit(limit, maximum=500)
+        status_value: str | None = None
+        if status is not None:
+            try:
+                status_value = MaintenanceProposalStatus(status).value
+            except ValueError as exc:
+                raise InvalidInputError(f"unknown maintenance status {status!r}") from exc
+        with self._db.read() as conn:
+            if status_value is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM maintenance_proposals
+                    WHERE tenant_id = ?
+                    ORDER BY created_at DESC, id ASC
+                    LIMIT ?
+                    """,
+                    (tenant, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM maintenance_proposals
+                    WHERE tenant_id = ? AND status = ?
+                    ORDER BY created_at DESC, id ASC
+                    LIMIT ?
+                    """,
+                    (tenant, status_value, limit),
+                ).fetchall()
+        return [self._maintenance_from_row(row) for row in rows]
+
+    def get_maintenance_proposal(self, tenant_id: str, proposal_id: str) -> MaintenanceProposal:
+        tenant = self._tenant(tenant_id)
+        proposal_id = self._memory_id(proposal_id)
+        with self._db.read() as conn:
+            row = self._fetch_maintenance_row(conn, tenant, proposal_id)
+            if row is None:
+                raise NotFoundError(
+                    f"maintenance proposal {proposal_id!r} does not exist in tenant {tenant!r}"
+                )
+            return self._maintenance_from_row(row)
+
+    def restore(
+        self,
+        tenant_id: str,
+        memory_id: str,
+        *,
+        reason: str = "restored",
+        actor: str = "api",
+    ) -> Memory:
+        """Bring an invalidated memory back to active.
+
+        This is the counterpart to archival. It does not resurrect a superseded
+        claim and it does not repair dependents that were retired.
+        """
+        tenant = self._tenant(tenant_id)
+        memory_id = self._memory_id(memory_id)
+        reason = self._reason(reason)
+        actor = self._actor(actor)
+        now = utc_now()
+        with self._db.write() as conn:
+            row = self._fetch_memory_row(conn, tenant, memory_id)
+            if row is None:
+                raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
+            current = self._memory_from_row(row)
+            if current.status is MemoryStatus.ACTIVE:
+                return current
+            if current.status is not MemoryStatus.INVALIDATED:
+                raise InvalidStateError("only an invalidated memory can be restored")
+            restored = current.model_copy(
+                update={
+                    "status": MemoryStatus.ACTIVE,
+                    "version": current.version + 1,
+                    "updated_at": now,
+                    "invalidated_at": None,
+                    "invalidation_reason": None,
+                    "superseded_by": None,
+                }
+            )
+            conn.execute(
+                """
+                UPDATE memories
+                SET status = ?, version = ?, updated_at = ?, invalidated_at = NULL,
+                    invalidation_reason = NULL, superseded_by = NULL
+                WHERE tenant_id = ? AND id = ?
+                """,
+                (
+                    restored.status.value,
+                    restored.version,
+                    to_db_timestamp(now),
+                    tenant,
+                    memory_id,
+                ),
+            )
+            self._insert_version(conn, restored, actor=actor, reason=reason, created_at=now)
+            self._audit(
+                conn,
+                tenant=tenant,
+                action="memory.restored",
+                memory_id=memory_id,
+                actor=actor,
+                detail={"reason": reason, "version": restored.version},
+                created_at=now,
+            )
+        return restored
+
     def _apply_decision_in_conn(
         self,
         conn: sqlite3.Connection,
@@ -1850,6 +2310,145 @@ class Engram:
             ],
         }
         return content_sha256(canonical_json(payload))
+
+    def _apply_maintenance_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        proposal: MaintenanceProposal,
+        actor: str,
+        now: datetime,
+    ) -> MaintenanceApplication:
+        invalidated: list[str] = []
+        if proposal.action in {MaintenanceAction.EXPIRE, MaintenanceAction.ARCHIVE}:
+            reason = "expired" if proposal.action is MaintenanceAction.EXPIRE else "archived"
+            for memory_id in proposal.memory_ids:
+                row = self._fetch_memory_row(conn, tenant, memory_id)
+                if row is None:
+                    continue
+                if self._memory_from_row(row).status is not MemoryStatus.ACTIVE:
+                    continue
+                invalidated.extend(
+                    self._cascade_invalidate(
+                        conn,
+                        tenant=tenant,
+                        source_id=memory_id,
+                        reason=reason,
+                        actor=actor,
+                        now=now,
+                        include_source=True,
+                    )
+                )
+        elif proposal.action is MaintenanceAction.FORGET:
+            for memory_id in proposal.memory_ids:
+                row = self._fetch_memory_row(conn, tenant, memory_id)
+                if row is None:
+                    continue
+                memory = self._memory_from_row(row)
+                threshold = float(proposal.detail.get("protect_importance", 1.0))
+                kinds = {MemoryKind(kind) for kind in proposal.detail.get("protect_kinds", [])}
+                tags = set(proposal.detail.get("protect_tags", []))
+                if (
+                    memory.importance >= threshold
+                    or memory.kind in kinds
+                    or set(memory.tags) & tags
+                ):
+                    raise InvalidStateError("a protected memory cannot be forgotten")
+                invalidated.extend(
+                    self._cascade_invalidate(
+                        conn,
+                        tenant=tenant,
+                        source_id=memory_id,
+                        reason=f"dependency {memory_id} was deleted",
+                        actor=actor,
+                        now=now,
+                    )
+                )
+                conn.execute(
+                    "DELETE FROM memories WHERE tenant_id = ? AND id = ?", (tenant, memory_id)
+                )
+        else:
+            raise InvalidStateError(f"unsupported maintenance action {proposal.action.value!r}")
+        return MaintenanceApplication(
+            proposal=proposal,
+            invalidated_ids=tuple(invalidated),
+        )
+
+    def _insert_maintenance_row(
+        self, conn: sqlite3.Connection, proposal: MaintenanceProposal
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO maintenance_proposals (
+                tenant_id, id, action, status, memory_ids, reason, idempotency_key,
+                base_states, detail, created_at, updated_at, applied_at, rejected_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                proposal.tenant_id,
+                proposal.id,
+                proposal.action.value,
+                proposal.status.value,
+                canonical_json(list(proposal.memory_ids)),
+                proposal.reason,
+                proposal.idempotency_key,
+                canonical_json(proposal.base_states),
+                canonical_json(proposal.detail),
+                to_db_timestamp(proposal.created_at),
+                to_db_timestamp(proposal.updated_at),
+                to_db_timestamp(proposal.applied_at) if proposal.applied_at else None,
+                to_db_timestamp(proposal.rejected_at) if proposal.rejected_at else None,
+            ),
+        )
+
+    def _update_maintenance_row(
+        self, conn: sqlite3.Connection, proposal: MaintenanceProposal
+    ) -> None:
+        conn.execute(
+            """
+            UPDATE maintenance_proposals
+            SET status = ?, detail = ?, updated_at = ?, applied_at = ?, rejected_at = ?
+            WHERE tenant_id = ? AND id = ?
+            """,
+            (
+                proposal.status.value,
+                canonical_json(proposal.detail),
+                to_db_timestamp(proposal.updated_at),
+                to_db_timestamp(proposal.applied_at) if proposal.applied_at else None,
+                to_db_timestamp(proposal.rejected_at) if proposal.rejected_at else None,
+                proposal.tenant_id,
+                proposal.id,
+            ),
+        )
+
+    def _fetch_maintenance_row(
+        self, conn: sqlite3.Connection, tenant: str, proposal_id: str
+    ) -> sqlite3.Row | None:
+        return cast(
+            sqlite3.Row | None,
+            conn.execute(
+                "SELECT * FROM maintenance_proposals WHERE tenant_id = ? AND id = ?",
+                (tenant, proposal_id),
+            ).fetchone(),
+        )
+
+    def _maintenance_from_row(self, row: sqlite3.Row) -> MaintenanceProposal:
+        return MaintenanceProposal(
+            tenant_id=str(row["tenant_id"]),
+            id=str(row["id"]),
+            action=MaintenanceAction(str(row["action"])),
+            status=MaintenanceProposalStatus(str(row["status"])),
+            memory_ids=tuple(str(item) for item in json.loads(str(row["memory_ids"]))),
+            reason=str(row["reason"]),
+            idempotency_key=str(row["idempotency_key"]),
+            base_states=cast(dict[str, str], json.loads(str(row["base_states"]))),
+            detail=cast(dict[str, Any], json.loads(str(row["detail"]))),
+            created_at=from_db_timestamp(str(row["created_at"])),
+            updated_at=from_db_timestamp(str(row["updated_at"])),
+            applied_at=self._optional_timestamp(row["applied_at"]),
+            rejected_at=self._optional_timestamp(row["rejected_at"]),
+        )
 
     def _insert_proposal_row(self, conn: sqlite3.Connection, proposal: ReasoningProposal) -> None:
         conn.execute(
@@ -2551,8 +3150,16 @@ class Engram:
                 """,
                 (tenant,),
             ).fetchall()
+            maintenance_rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS count FROM maintenance_proposals
+                WHERE tenant_id = ? GROUP BY status
+                """,
+                (tenant,),
+            ).fetchall()
 
         proposal_statuses = {str(row["status"]): int(row["count"]) for row in proposal_rows}
+        maintenance_statuses = {str(row["status"]): int(row["count"]) for row in maintenance_rows}
         statuses = {str(row["status"]): int(row["count"]) for row in status_rows}
         by_kind = {kind.value: 0 for kind in MemoryKind}
         by_kind.update({str(row["kind"]): int(row["count"]) for row in kind_rows})
@@ -2567,6 +3174,10 @@ class Engram:
             unresolved_contradictions=int(contradiction_count),
             pending_proposals=proposal_statuses.get(ReasoningProposalStatus.PENDING.value, 0),
             stale_proposals=proposal_statuses.get(ReasoningProposalStatus.STALE.value, 0),
+            pending_maintenance=maintenance_statuses.get(
+                MaintenanceProposalStatus.PENDING.value, 0
+            ),
+            stale_maintenance=maintenance_statuses.get(MaintenanceProposalStatus.STALE.value, 0),
         )
 
     # ------------------------------------------------------------------

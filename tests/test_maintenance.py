@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from engram import (
+    ConflictError,
+    Engram,
+    InvalidStateError,
+    MaintenanceAction,
+    MaintenanceProposalStatus,
+    MemoryKind,
+    MemoryPatch,
+    MemoryStatus,
+    NotFoundError,
+    RetentionPolicy,
+    Source,
+)
+
+
+def _at(year: int) -> datetime:
+    return datetime(year, 1, 1, tzinfo=UTC)
+
+
+def test_default_policy_does_nothing_to_healthy_memories(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember("tenant-a", "The office is in Shoreditch", source=source("office"))
+
+    report = engram.generate_maintenance_proposals("tenant-a", dry_run=True)
+
+    assert report.generated == 0
+    assert report.items == ()
+
+
+def test_expiry_is_a_dry_run_until_applied(engram: Engram, source: Callable[..., Source]) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The standup is at 09:30",
+        source=source("standup"),
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+
+    preview = engram.generate_maintenance_proposals("tenant-a", dry_run=True)
+
+    assert preview.dry_run is True
+    assert preview.generated == 1
+    assert preview.items[0].action is MaintenanceAction.EXPIRE
+    assert engram.get("tenant-a", memory.id).status is MemoryStatus.ACTIVE
+    assert engram.maintenance_proposals("tenant-a") == []
+
+    report = engram.generate_maintenance_proposals("tenant-a")
+    application = engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    assert application.proposal.status is MaintenanceProposalStatus.APPLIED
+    assert application.invalidated_ids == (memory.id,)
+    retired = engram.get("tenant-a", memory.id)
+    assert retired.status is MemoryStatus.INVALIDATED
+    assert retired.version == 2
+
+
+def test_a_protected_memory_is_not_archived(engram: Engram, source: Callable[..., Source]) -> None:
+    engram.remember(
+        "tenant-a",
+        "The deploy key rotation runbook",
+        source=source("runbook"),
+        kind=MemoryKind.PROCEDURAL,
+        occurred_at=_at(2020),
+    )
+    important = engram.remember(
+        "tenant-a",
+        "The billing database is in eu-west-1",
+        source=source("billing"),
+        importance=0.95,
+        occurred_at=_at(2020),
+    )
+
+    report = engram.generate_maintenance_proposals(
+        "tenant-a",
+        policy=RetentionPolicy(archive_after_days=1),
+        dry_run=True,
+    )
+
+    assert report.generated == 0
+    assert report.protected == 2
+    assert engram.get("tenant-a", important.id).status is MemoryStatus.ACTIVE
+
+
+def test_archive_is_reversible(engram: Engram, source: Callable[..., Source]) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "Old release notes",
+        source=source("notes"),
+        occurred_at=_at(2020),
+        importance=0.2,
+    )
+    policy = RetentionPolicy(archive_after_days=1)
+    report = engram.generate_maintenance_proposals("tenant-a", policy=policy)
+    engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    assert engram.get("tenant-a", memory.id).status is MemoryStatus.INVALIDATED
+
+    restored = engram.restore("tenant-a", memory.id)
+
+    assert restored.status is MemoryStatus.ACTIVE
+    assert restored.version == 3
+    assert restored.invalidation_reason is None
+    assert len(engram.history("tenant-a", memory.id)) == 3
+
+
+def test_hard_delete_requires_the_policy_and_invalidates_dependents(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    root = engram.remember(
+        "tenant-a",
+        "The old vendor API is retired",
+        source=source("vendor"),
+        importance=0.2,
+    )
+    dependent = engram.remember(
+        "tenant-a",
+        "The importer still calls the vendor API",
+        source=source("importer"),
+        importance=0.2,
+    )
+    engram.link("tenant-a", dependent.id, root.id)
+    engram.invalidate("tenant-a", root.id, reason="archived")
+
+    without_delete = engram.generate_maintenance_proposals(
+        "tenant-a",
+        policy=RetentionPolicy(forget_after_days=0),
+    )
+    assert without_delete.generated == 0
+
+    report = engram.generate_maintenance_proposals(
+        "tenant-a",
+        policy=RetentionPolicy(allow_hard_delete=True, forget_after_days=0),
+    )
+    engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    with pytest.raises(NotFoundError):
+        engram.get("tenant-a", root.id)
+    with pytest.raises(NotFoundError):
+        engram.evidence("tenant-a", root.id)
+    assert engram.get("tenant-a", dependent.id).status is MemoryStatus.INVALIDATED
+
+
+def test_hard_delete_refuses_a_memory_that_became_protected(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember("tenant-a", "A note", source=source("note"), importance=0.2)
+    engram.invalidate("tenant-a", memory.id, reason="archived")
+    report = engram.generate_maintenance_proposals(
+        "tenant-a",
+        policy=RetentionPolicy(allow_hard_delete=True, forget_after_days=0),
+    )
+    import sqlite3
+
+    conn = sqlite3.connect(engram.path)
+    try:
+        conn.execute("UPDATE memories SET importance = 0.95 WHERE id = ?", (memory.id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(InvalidStateError, match="protected"):
+        engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    assert (
+        engram.get_maintenance_proposal("tenant-a", report.proposals[0].id).status
+        is MaintenanceProposalStatus.PENDING
+    )
+
+
+def test_a_changed_memory_makes_a_maintenance_proposal_stale(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The standup is at 09:30",
+        source=source("standup"),
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    report = engram.generate_maintenance_proposals("tenant-a")
+    engram.revise("tenant-a", memory.id, MemoryPatch(importance=0.4))
+
+    with pytest.raises(ConflictError, match="stale"):
+        engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    assert (
+        engram.get_maintenance_proposal("tenant-a", report.proposals[0].id).status
+        is MaintenanceProposalStatus.STALE
+    )
+
+
+def test_maintenance_is_idempotent_and_rejectable(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The standup is at 09:30",
+        source=source("standup"),
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    first = engram.generate_maintenance_proposals("tenant-a")
+    second = engram.generate_maintenance_proposals("tenant-a")
+
+    assert first.generated == 1
+    assert second.generated == 1
+    assert second.duplicates == 1
+    assert second.proposals == ()
+    assert len(engram.maintenance_proposals("tenant-a")) == 1
+
+    proposal = engram.reject_maintenance_proposal(
+        "tenant-a", first.proposals[0].id, reason="not yet"
+    )
+    assert proposal.status is MaintenanceProposalStatus.REJECTED
+    with pytest.raises(InvalidStateError):
+        engram.apply_maintenance_proposal("tenant-a", first.proposals[0].id)
+
+
+def test_maintenance_respects_tenant_isolation(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The standup is at 09:30",
+        source=source("standup"),
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    proposal = engram.generate_maintenance_proposals("tenant-a").proposals[0]
+
+    assert engram.maintenance_proposals("tenant-b") == []
+    with pytest.raises(NotFoundError):
+        engram.get_maintenance_proposal("tenant-b", proposal.id)
+    with pytest.raises(NotFoundError):
+        engram.apply_maintenance_proposal("tenant-b", proposal.id)

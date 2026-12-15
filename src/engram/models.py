@@ -576,6 +576,8 @@ class MemoryStats(BaseModel):
     unresolved_contradictions: int
     pending_proposals: int = 0
     stale_proposals: int = 0
+    pending_maintenance: int = 0
+    stale_maintenance: int = 0
 
 
 class ExtractedCandidate(BaseModel):

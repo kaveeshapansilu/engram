@@ -277,7 +277,7 @@ def test_temporal_migration_backfills_legacy_rows(
 
     monkeypatch.setattr(engram.db, "_discover_migrations", discover)
     with Engram(path) as instance:
-        assert instance.schema_version == 7
+        assert instance.schema_version == 8
         memory = instance.get("tenant-a", "mem_legacy")
         assert memory.valid_from == datetime(2026, 1, 1, tzinfo=UTC)
         assert memory.valid_to is None
