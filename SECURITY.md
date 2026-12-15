@@ -202,13 +202,30 @@ be at least 16 characters; the tool does not generate or rotate them. Put a real
 identity provider in front of the service if you need rotation, revocation or
 per-user accounts. The static table is for single-tenant and local deployments.
 
-Limits are deliberately crude: request bodies over 256 KB are refused when the
-`Content-Length` header declares them, recall is capped at 50 results, the
-context budget at 200,000 tokens and the candidate count at 100. A chunked
-request without a declared length is not measured, so a reverse proxy should
-enforce a body limit as well. Responses set `Cache-Control: no-store` and
-`X-Content-Type-Options: nosniff`; there is no CORS middleware, because the
-service is not meant to be called from a browser origin.
+The service measures the bytes it actually receives. `BodyLimitMiddleware`
+buffers `http.request` chunks up to `ENGRAM_MAX_BODY_BYTES` (256 KB by default),
+replays them to the application, rejects an oversized declared `Content-Length`
+with 413, rejects an invalid declared length with 400, and drops the request if
+the client disconnects mid-body. A reverse proxy should still enforce its own
+limit so oversized traffic is refused before it reaches Python.
+
+Other limits are deliberately crude: recall is capped at 50 results, the context
+budget at 200,000 tokens and the candidate count at 100.
+
+`ENGRAM_MAX_CONCURRENT_REQUESTS` (default 32) returns 503 with `Retry-After`
+instead of queueing without bound. `ENGRAM_RATE_LIMIT_PER_MINUTE` (default 600)
+and `ENGRAM_RATE_LIMIT_BURST` (default 60) apply a token bucket per authenticated
+principal and return 429 with `Retry-After`. Set the rate limit to 0 to disable
+it. The bucket lives in process memory, so a deployment with N workers allows
+roughly N times the configured rate. That is documented for what it is. If you
+need an exact global limit, put it in the reverse proxy or a shared store; do
+not pretend this dict is one.
+
+`/healthz` is a liveness check and does not touch storage. `/readyz` runs a
+trivial query and returns 503 while the process is draining or the database is
+unusable. Both are unauthenticated and expose no tenant data. Responses set
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`; there is no CORS
+middleware, because the service is not meant to be called from a browser origin.
 
 Error responses carry the exception type and message for known engine errors and
 never include a traceback or a SQL statement. The service does not log request

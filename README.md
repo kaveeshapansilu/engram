@@ -539,6 +539,7 @@ engram --db ./memory.db --tenant user:alice recall "billing deploy"
 engram --db ./memory.db --tenant user:alice context "billing deploy" --budget 400
 engram --db ./memory.db --tenant user:alice maintenance --archive-after-days 90
 engram --db ./memory.db --tenant user:alice maintenance --archive-after-days 90 --apply
+engram --db ./memory.db backup --to ./engram-snapshot.db
 ```
 
 Add `--json` for machine-readable output. Maintenance is a dry run unless you
@@ -559,11 +560,13 @@ tenant from that token and ignores any tenant in the body; a mismatched
 applied maintenance policy with hard delete needs it too. Errors are returned as
 `{"error": "...", "detail": "..."}`, not tracebacks.
 
-Routes: `GET /healthz`, `GET /v1/stats`, `GET /v1/health`, `POST /v1/memories`,
-`GET /v1/memories/{id}`, `GET /v1/memories/{id}/explain`,
-`POST /v1/memories/{id}/forget`, `POST /v1/recall`, `POST /v1/context`,
-`POST /v1/predict`, `POST /v1/maintenance`. Request bodies are bounded and
-declared bodies over 256 KB are refused.
+Routes: `GET /healthz`, `GET /readyz`, `GET /v1/stats`, `GET /v1/health`,
+`POST /v1/memories`, `GET /v1/memories/{id}`,
+`GET /v1/memories/{id}/explain`, `POST /v1/memories/{id}/forget`,
+`POST /v1/recall`, `POST /v1/context`, `POST /v1/predict`,
+`POST /v1/maintenance`. Request bodies are measured as they arrive and refused
+over 256 KB. Concurrency and per-principal rate limits are configurable; see
+`DEPLOYMENT.md` for the variables, reverse proxy setup, backup and restore.
 
 ### MCP
 
