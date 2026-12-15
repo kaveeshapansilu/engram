@@ -722,6 +722,8 @@ class ReasoningProposal(BaseModel):
     status: ReasoningProposalStatus
     base_version_left: int = Field(ge=1)
     base_version_right: int = Field(ge=1)
+    base_state_left: str | None = None
+    base_state_right: str | None = None
     idempotency_key: str
     actor: str
     detail: dict[str, Any] = Field(default_factory=dict)

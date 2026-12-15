@@ -384,6 +384,8 @@ def candidate_idempotency_key(
     decision: ReasoningDecision,
     left_version: int,
     right_version: int,
+    left_state: str | None = None,
+    right_state: str | None = None,
 ) -> str:
     """Stable key for a decision about one pair at one snapshot version.
 
@@ -401,6 +403,8 @@ def candidate_idempotency_key(
         "loser_id": decision.loser_id,
         "left_version": left_version,
         "right_version": right_version,
+        "left_state": left_state,
+        "right_state": right_state,
     }
     digest = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
     return f"reason:{digest}"

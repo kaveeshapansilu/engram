@@ -1381,6 +1381,9 @@ class Engram:
             ).fetchall()
             memories = [self._memory_from_row(row) for row in rows]
             evidence = self._evidence_map(conn, tenant, [memory.id for memory in memories])
+            states = {
+                memory.id: self._memory_state_digest(conn, tenant, memory.id) for memory in memories
+            }
 
         candidates = generate_candidates(memories, max_candidates=max_candidates)
         by_id = {memory.id: memory for memory in memories}
@@ -1429,6 +1432,10 @@ class Engram:
                     or right_memory.status is not MemoryStatus.ACTIVE
                     or left_memory.version != candidate.left.version
                     or right_memory.version != candidate.right.version
+                    or self._memory_state_digest(conn, tenant, left_memory.id)
+                    != states[left_memory.id]
+                    or self._memory_state_digest(conn, tenant, right_memory.id)
+                    != states[right_memory.id]
                 ):
                     skipped += 1
                     continue
@@ -1440,6 +1447,8 @@ class Engram:
                     decision=decision,
                     left_version=left_memory.version,
                     right_version=right_memory.version,
+                    left_state=states[left_memory.id],
+                    right_state=states[right_memory.id],
                 )
                 existing = conn.execute(
                     """
@@ -1466,6 +1475,8 @@ class Engram:
                     status=ReasoningProposalStatus.PENDING,
                     base_version_left=left_memory.version,
                     base_version_right=right_memory.version,
+                    base_state_left=states[left_memory.id],
+                    base_state_right=states[right_memory.id],
                     idempotency_key=key,
                     actor=actor,
                     detail={
@@ -1581,19 +1592,34 @@ class Engram:
 
             left_row = self._fetch_memory_row(conn, tenant, proposal.left_id)
             right_row = self._fetch_memory_row(conn, tenant, proposal.right_id)
-            if (
+            version_moved = (
                 left_row is None
                 or right_row is None
-                or self._memory_from_row(left_row).version != proposal.base_version_left
-                or self._memory_from_row(right_row).version != proposal.base_version_right
-            ):
+                or int(left_row["version"]) != proposal.base_version_left
+                or int(right_row["version"]) != proposal.base_version_right
+            )
+            state_moved = (
+                proposal.base_state_left is not None
+                and self._memory_state_digest(conn, tenant, proposal.left_id)
+                != proposal.base_state_left
+            ) or (
+                proposal.base_state_right is not None
+                and self._memory_state_digest(conn, tenant, proposal.right_id)
+                != proposal.base_state_right
+            )
+            if version_moved or state_moved:
+                reason = (
+                    "a memory version changed after the proposal"
+                    if version_moved
+                    else "evidence or links changed after the proposal"
+                )
                 updated = proposal.model_copy(
                     update={
                         "status": ReasoningProposalStatus.STALE,
                         "updated_at": now,
                         "detail": {
                             **proposal.detail,
-                            "stale_reason": "a memory version changed after the proposal",
+                            "stale_reason": reason,
                         },
                     }
                 )
@@ -1610,8 +1636,8 @@ class Engram:
                 stale = True
                 application = ProposalApplication(proposal=updated)
             else:
-                left = self._memory_from_row(left_row)
-                right = self._memory_from_row(right_row)
+                left = self._memory_from_row(cast(sqlite3.Row, left_row))
+                right = self._memory_from_row(cast(sqlite3.Row, right_row))
                 resolution, contradiction_created, affected = self._apply_decision_in_conn(
                     conn,
                     tenant=tenant,
@@ -1780,15 +1806,61 @@ class Engram:
         best = max(TRUST_RANK.get(str(row["trust"]), 0) for row in rows)
         return (best, len(rows))
 
+    def _memory_state_digest(self, conn: sqlite3.Connection, tenant: str, memory_id: str) -> str:
+        """Digest the state a reasoning decision was based on.
+
+        The content version misses two things that matter: evidence can be
+        attached without a content change, and dependency or support links can
+        be added or removed. A proposal is only valid for the snapshot it was
+        shown, so apply compares this digest instead of trusting the counter.
+        """
+        row = conn.execute(
+            "SELECT status, version FROM memories WHERE tenant_id = ? AND id = ?",
+            (tenant, memory_id),
+        ).fetchone()
+        if row is None:
+            return "missing"
+        evidence = conn.execute(
+            """
+            SELECT id, quote_sha256, observed_at
+            FROM evidence
+            WHERE tenant_id = ? AND memory_id = ?
+            ORDER BY id
+            """,
+            (tenant, memory_id),
+        ).fetchall()
+        links = conn.execute(
+            """
+            SELECT from_id, to_id, relation
+            FROM memory_links
+            WHERE tenant_id = ? AND (from_id = ? OR to_id = ?)
+            ORDER BY from_id, to_id, relation
+            """,
+            (tenant, memory_id, memory_id),
+        ).fetchall()
+        payload = {
+            "status": str(row["status"]),
+            "version": int(row["version"]),
+            "evidence": [
+                [str(item["id"]), str(item["quote_sha256"]), str(item["observed_at"])]
+                for item in evidence
+            ],
+            "links": [
+                [str(link["from_id"]), str(link["to_id"]), str(link["relation"])] for link in links
+            ],
+        }
+        return content_sha256(canonical_json(payload))
+
     def _insert_proposal_row(self, conn: sqlite3.Connection, proposal: ReasoningProposal) -> None:
         conn.execute(
             """
             INSERT INTO reasoning_proposals (
                 tenant_id, id, left_id, right_id, verdict, winner_id, loser_id,
                 confidence, rationale, provider, model, status, base_version_left,
-                base_version_right, idempotency_key, actor, detail, created_at,
+                base_version_right, base_state_left, base_state_right,
+                idempotency_key, actor, detail, created_at,
                 updated_at, applied_at, rejected_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 proposal.tenant_id,
@@ -1805,6 +1877,8 @@ class Engram:
                 proposal.status.value,
                 proposal.base_version_left,
                 proposal.base_version_right,
+                proposal.base_state_left,
+                proposal.base_state_right,
                 proposal.idempotency_key,
                 proposal.actor,
                 canonical_json(proposal.detail),
@@ -1860,6 +1934,8 @@ class Engram:
             status=ReasoningProposalStatus(str(row["status"])),
             base_version_left=int(row["base_version_left"]),
             base_version_right=int(row["base_version_right"]),
+            base_state_left=cast(str | None, row["base_state_left"]),
+            base_state_right=cast(str | None, row["base_state_right"]),
             idempotency_key=str(row["idempotency_key"]),
             actor=str(row["actor"]),
             detail=cast(dict[str, Any], json.loads(str(row["detail"]))),

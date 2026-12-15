@@ -314,6 +314,68 @@ def test_a_proposal_goes_stale_when_a_memory_changes(
     assert engram.stats("tenant-a").stale_proposals == 1
 
 
+def test_attaching_evidence_marks_a_proposal_stale(
+    engram: Engram,
+    source: Callable[..., Source],
+) -> None:
+    left = engram.remember("tenant-a", "Alice lives in London", source=source("London"))
+    engram.remember("tenant-a", "Alice lives in Berlin", source=source("Berlin"))
+    report = engram.generate_reasoning_proposals(
+        "tenant-a",
+        provider=_always(
+            ReasoningDecision(verdict="contradicts", confidence=0.6, rationale="conflict")
+        ),
+    )
+    engram.attach_evidence("tenant-a", left.id, source("London again"))
+
+    with pytest.raises(ConflictError, match="stale"):
+        engram.apply_proposal("tenant-a", report.proposals[0].id)
+
+    stored = engram.get_proposal("tenant-a", report.proposals[0].id)
+    assert stored.status is ReasoningProposalStatus.STALE
+    assert "evidence or links" in str(stored.detail.get("stale_reason"))
+
+
+def test_a_new_dependency_marks_a_proposal_stale(
+    engram: Engram,
+    source: Callable[..., Source],
+) -> None:
+    left = engram.remember("tenant-a", "Alice lives in London", source=source("London"))
+    engram.remember("tenant-a", "Alice lives in Berlin", source=source("Berlin"))
+    context = engram.remember("tenant-a", "Alice moved in 2025", source=source("moved"))
+    report = engram.generate_reasoning_proposals(
+        "tenant-a",
+        provider=_always(
+            ReasoningDecision(verdict="contradicts", confidence=0.6, rationale="conflict")
+        ),
+    )
+    engram.link("tenant-a", left.id, context.id)
+
+    with pytest.raises(ConflictError, match="stale"):
+        engram.apply_proposal("tenant-a", report.proposals[0].id)
+
+    stored = engram.get_proposal("tenant-a", report.proposals[0].id)
+    assert stored.status is ReasoningProposalStatus.STALE
+
+
+def test_regeneration_after_a_state_change_is_not_a_duplicate(
+    engram: Engram,
+    source: Callable[..., Source],
+) -> None:
+    left = engram.remember("tenant-a", "Alice lives in London", source=source("London"))
+    engram.remember("tenant-a", "Alice lives in Berlin", source=source("Berlin"))
+    provider = _always(
+        ReasoningDecision(verdict="contradicts", confidence=0.6, rationale="conflict")
+    )
+    first = engram.generate_reasoning_proposals("tenant-a", provider=provider)
+    engram.attach_evidence("tenant-a", left.id, source("London again"))
+    second = engram.generate_reasoning_proposals("tenant-a", provider=provider)
+
+    assert second.proposed == 1
+    assert second.duplicates == 0
+    assert second.proposals[0].id != first.proposals[0].id
+
+
 def test_rejected_proposals_cannot_be_applied(
     engram: Engram,
     source: Callable[..., Source],
