@@ -632,6 +632,24 @@ def test_atomic_ingestion_stores_the_whole_document(tmp_path: Path) -> None:
         assert instance.stats("tenant-a").evidence == 2
 
 
+def test_atomic_ingestion_replays_as_a_no_op(tmp_path: Path) -> None:
+    text = "Billing deploys on Friday. The office is in Camden."
+    with Engram(tmp_path / "memory.db", extractor=SentenceExtractionProvider()) as instance:
+        first = instance.ingest(
+            "tenant-a", text, source_kind="document", source_id="doc-1", atomic=True
+        )
+        second = instance.ingest(
+            "tenant-a", text, source_kind="document", source_id="doc-1", atomic=True
+        )
+        assert first.stored == 2
+        assert second.stored == 0
+        assert second.duplicates == 2
+        assert second.evidence_added == 0
+        assert set(second.duplicate_memory_ids) == set(first.memory_ids)
+        assert instance.stats("tenant-a").total == 2
+        assert instance.stats("tenant-a").evidence == 2
+
+
 def test_atomic_ingestion_rolls_back_the_whole_document_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
