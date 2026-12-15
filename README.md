@@ -16,9 +16,12 @@ favorite programming language.
 
 ## Status
 
-This is an early release, not a finished product. The core engine works and is
-covered by tests. Anything not listed here is not implemented yet. See
-[ROADMAP.md](ROADMAP.md) for the honest version.
+This is an alpha release candidate, not a finished product. The core engine works
+and is covered by tests. Anything not listed here is not implemented yet. See
+[ROADMAP.md](ROADMAP.md) for the honest version and
+[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for what still blocks a publishable
+release. The current distribution name conflicts with an existing PyPI project,
+so this checkout is not installable from PyPI.
 
 Working now:
 
@@ -49,7 +52,9 @@ Working now:
 - Hard-budget context packing with pluggable token counting
 - A local operator CLI
 - An authenticated HTTP service and a narrow MCP server, both optional extras
-- Offline examples and a minimal container image
+- Process concurrency, per-principal rate limits and measured request body limits
+- Readiness checks, graceful shutdown and online backup snapshots
+- Offline examples, a minimal container image and a reproducible evaluation suite
 
 Not here yet: a dashboard, Postgres or pgvector, a TypeScript SDK, hosted
 embedding or model providers, and background scheduling. Engram makes no
@@ -76,8 +81,10 @@ The base install is the engine, Pydantic and SQLite. The HTTP service and MCP
 are extras, so a library user does not pull in a web stack:
 
 ```bash
-uv sync --extra server   # FastAPI and uvicorn
-uv sync --extra mcp      # the MCP SDK
+uv sync --extra server    # FastAPI and uvicorn
+uv sync --extra mcp       # the MCP SDK
+uv sync --extra semantic  # local sentence-transformers embeddings
+uv sync --extra fast      # numpy batch vector scoring
 ```
 
 That installs two entry points: `engram` for local operations and `engram-mcp`
@@ -668,6 +675,8 @@ database.
 | `extract_candidates(tenant, text, ...)` | Validate extraction output without writing |
 | `ingest(tenant, text, ...)` | Extract, validate and store candidates with provenance |
 | `stats(tenant)` | Counts by status and kind |
+| `ping()` | Check that the database connection still answers |
+| `backup(path)` | Write a consistent SQLite snapshot without stopping writers |
 
 The engine is the whole API. The CLI, HTTP routes and MCP tools are thin adapters
 over these methods.
@@ -693,9 +702,11 @@ uv run python benchmarks/context_eval.py
 ```
 
 The design decisions and their tradeoffs live in
-[ARCHITECTURE.md](ARCHITECTURE.md). Competitive notes, including what is still
-unproven, live in [RESEARCH.md](RESEARCH.md). Security policy is in
-[SECURITY.md](SECURITY.md).
+[ARCHITECTURE.md](ARCHITECTURE.md). The public API map is in [API.md](API.md).
+Deployment, proxy, backup and restore notes are in [DEPLOYMENT.md](DEPLOYMENT.md).
+Competitive notes, including what is still unproven, live in
+[RESEARCH.md](RESEARCH.md). Security policy is in [SECURITY.md](SECURITY.md), and
+dependency licenses are reviewed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## License
 

@@ -3,9 +3,10 @@
 All notable changes are recorded here. The format follows Keep a Changelog and
 the project uses semantic versioning once there is a stable public API.
 
-## Unreleased
+## 0.3.0a1 - 2026-12-15
 
-Retrieval hardening and evidence-backed extraction. The package is not published.
+Alpha release candidate. Hardening, production essentials, evaluation and
+packaging. The package and container image are not published.
 
 ### Added
 
@@ -58,6 +59,18 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - Stale-state protection, idempotent generation and policy bounds for maintenance
 - `assemble_context()` for hard-budget context packing with provenance,
   redundancy reduction and dependency-aware assembly
+- `ContextPolicy.min_relevance` with a `low_relevance` exclusion reason, applied
+  to recall items but not dependency support
+- `EncoderTokenCounter` for any tokenizer with `encode(text) -> Sequence[int]`
+- Request body limits measured on received chunked bytes, with replay and
+  disconnect handling
+- Process concurrency, per-principal rate and failed-authentication limits
+- `/readyz`, `Engram.ping()` and online `Engram.backup()` with an `engram backup`
+  command
+- A reproducible evaluation suite in `benchmarks/suite.py`, including
+  deterministic capability checks and a context holdout split
+- `API.md`, `DEPLOYMENT.md`, `THIRD_PARTY.md` and `RELEASE_CHECKLIST.md`
+- Build-only release workflow with clean wheel and sdist install checks
 - `predict_context()` for deterministic predictive recall, with an optional
   query-suggestion provider and an access-frequency weight
 - `TokenCounter`, `EstimatedTokenCounter` and `CallableTokenCounter`, plus
@@ -118,8 +131,9 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - Summaries are extractive joins of existing quotes, not model paraphrases, and
   are marked unverified. No summary quality was evaluated.
 - Context weights and the redundancy threshold are not calibrated. The context
-  evaluation is a 17-memory synthetic fixture with a whitespace token estimate,
-  and both arms let two lexical distractors through.
+  evaluation is a 17-memory synthetic fixture with a whitespace token estimate.
+  Filtering leaves one lexical distractor on "billing database region"; no
+  threshold separates it from the gold row.
 - The default token counter is an estimate and can undercount scripts where
   characters are denser than four per token. Pass a real counter when the budget
   matters.
@@ -128,11 +142,20 @@ Retrieval hardening and evidence-backed extraction. The package is not published
   the damage.
 - The HTTP service uses a static bearer token table. There is no rotation,
   revocation, user database or OAuth flow, and one token maps to one tenant.
-- The 256 KB request limit trusts `Content-Length`. A chunked body is not
-  measured, so a reverse proxy should enforce its own limit.
+  The rate limiter is per process, so multiple workers multiply the configured
+  rate.
+- Request bodies are measured up to the configured limit, but a reverse proxy
+  should still enforce its own limit before traffic reaches Python.
 - The container image is built and smoke-tested locally but not published, and
   it contains only the HTTP service, not the MCP server.
 - The MCP extra tracks the 2.x SDK. Older 1.x clients are not supported.
+- No real-model retrieval, extraction, reasoning or context evaluation was run.
+  The suite is deterministic and offline; the optional semantic command is
+  documented but unmeasured here.
+- No external security review or penetration test has been performed.
+- Package and image publishing is disabled. A PyPI name check is not a
+  reservation.
+- There is no metrics endpoint, tracing exporter or distributed rate limiter.
 
 ## 0.2.0 - 2026-12-15
 
