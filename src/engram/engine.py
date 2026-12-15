@@ -58,6 +58,7 @@ from engram.maintenance import (
     MaintenanceProposalStatus,
     MaintenanceReport,
     RetentionPolicy,
+    content_key,
     maintenance_idempotency_key,
 )
 from engram.models import (
@@ -1767,6 +1768,26 @@ class Engram:
             states = {
                 memory.id: self._memory_state_digest(conn, tenant, memory.id) for memory in memories
             }
+            evidence_counts = {
+                str(row["memory_id"]): int(row["count"])
+                for row in conn.execute(
+                    """
+                    SELECT memory_id, COUNT(*) AS count FROM evidence
+                    WHERE tenant_id = ? GROUP BY memory_id
+                    """,
+                    (tenant,),
+                ).fetchall()
+            }
+            contradiction_pairs = {
+                frozenset({str(row["from_id"]), str(row["to_id"])})
+                for row in conn.execute(
+                    """
+                    SELECT from_id, to_id FROM memory_links
+                    WHERE tenant_id = ? AND relation = 'contradicts'
+                    """,
+                    (tenant,),
+                ).fetchall()
+            }
 
         items: list[MaintenanceItem] = []
         protected = 0
@@ -1827,6 +1848,50 @@ class Engram:
                                 },
                             )
                         )
+        if selected.allow_merges:
+            groups: dict[tuple[str, str], list[Memory]] = {}
+            for memory in memories:
+                if memory.status is not MemoryStatus.ACTIVE:
+                    continue
+                is_protected, _ = selected.protection(memory)
+                if is_protected:
+                    continue
+                groups.setdefault((memory.kind.value, content_key(memory.content)), []).append(
+                    memory
+                )
+            for (_, _), group in sorted(groups.items()):
+                if len(group) < 2:
+                    continue
+                if any(
+                    frozenset({left.id, right.id}) in contradiction_pairs
+                    for index, left in enumerate(group)
+                    for right in group[index + 1 :]
+                ):
+                    continue
+                group.sort(
+                    key=lambda memory: (
+                        -evidence_counts.get(memory.id, 0),
+                        -memory.importance,
+                        memory.created_at,
+                        memory.id,
+                    )
+                )
+                survivor, *losers = group
+                items.append(
+                    MaintenanceItem(
+                        action=MaintenanceAction.MERGE,
+                        memory_ids=(survivor.id, *(loser.id for loser in losers)),
+                        reason="duplicate content",
+                        detail={
+                            "survivor_id": survivor.id,
+                            "evidence_counts": {
+                                memory.id: evidence_counts.get(memory.id, 0) for memory in group
+                            },
+                        },
+                    )
+                )
+                if len(items) >= selected.max_actions:
+                    break
         items = items[: selected.max_actions]
         if dry_run:
             return MaintenanceReport(
@@ -2321,6 +2386,7 @@ class Engram:
         now: datetime,
     ) -> MaintenanceApplication:
         invalidated: list[str] = []
+        merged: list[str] = []
         if proposal.action in {MaintenanceAction.EXPIRE, MaintenanceAction.ARCHIVE}:
             reason = "expired" if proposal.action is MaintenanceAction.EXPIRE else "archived"
             for memory_id in proposal.memory_ids:
@@ -2368,11 +2434,160 @@ class Engram:
                 conn.execute(
                     "DELETE FROM memories WHERE tenant_id = ? AND id = ?", (tenant, memory_id)
                 )
+        elif proposal.action is MaintenanceAction.MERGE:
+            survivor_id = str(proposal.detail.get("survivor_id") or proposal.memory_ids[0])
+            if self._fetch_memory_row(conn, tenant, survivor_id) is None:
+                raise InvalidStateError("the merge survivor no longer exists")
+            for loser_id in proposal.memory_ids:
+                if loser_id == survivor_id:
+                    continue
+                row = self._fetch_memory_row(conn, tenant, loser_id)
+                if row is None:
+                    continue
+                merged.append(loser_id)
+                invalidated.extend(
+                    self._merge_memory_in_conn(
+                        conn,
+                        tenant=tenant,
+                        survivor_id=survivor_id,
+                        loser_id=loser_id,
+                        actor=actor,
+                        now=now,
+                    )
+                )
         else:
             raise InvalidStateError(f"unsupported maintenance action {proposal.action.value!r}")
         return MaintenanceApplication(
             proposal=proposal,
             invalidated_ids=tuple(invalidated),
+            merged_ids=tuple(merged),
+        )
+
+    def _merge_memory_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tenant: str,
+        survivor_id: str,
+        loser_id: str,
+        actor: str,
+        now: datetime,
+    ) -> list[str]:
+        """Fold one exact duplicate into a survivor without losing provenance.
+
+        Evidence is copied, dependency edges are repointed when that cannot
+        create a cycle, and the loser is retired rather than deleted. The caller
+        can restore it, and the supersession link records where it went.
+        """
+        for evidence in conn.execute(
+            """
+            SELECT kind, source_id, quote, quote_sha256, observed_at, metadata, trust, created_at
+            FROM evidence WHERE tenant_id = ? AND memory_id = ?
+            """,
+            (tenant, loser_id),
+        ).fetchall():
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO evidence (
+                    tenant_id, id, memory_id, kind, source_id, quote, quote_sha256,
+                    observed_at, metadata, trust, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tenant,
+                    new_id("ev"),
+                    survivor_id,
+                    str(evidence["kind"]),
+                    str(evidence["source_id"]),
+                    str(evidence["quote"]),
+                    str(evidence["quote_sha256"]),
+                    str(evidence["observed_at"]),
+                    str(evidence["metadata"]),
+                    str(evidence["trust"]),
+                    str(evidence["created_at"]),
+                ),
+            )
+        for link in conn.execute(
+            """
+            SELECT from_id FROM memory_links
+            WHERE tenant_id = ? AND to_id = ? AND relation = 'supports'
+            """,
+            (tenant, loser_id),
+        ).fetchall():
+            supporter = str(link["from_id"])
+            if supporter == survivor_id:
+                continue
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO memory_links
+                    (tenant_id, from_id, to_id, relation, created_by, created_at)
+                VALUES (?, ?, ?, 'supports', ?, ?)
+                """,
+                (tenant, supporter, survivor_id, actor, to_db_timestamp(now)),
+            )
+        for link in conn.execute(
+            """
+            SELECT to_id FROM memory_links
+            WHERE tenant_id = ? AND from_id = ? AND relation = 'depends_on'
+            """,
+            (tenant, loser_id),
+        ).fetchall():
+            target = str(link["to_id"])
+            if target != survivor_id and not self._would_cycle(conn, tenant, survivor_id, target):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_links
+                        (tenant_id, from_id, to_id, relation, created_by, created_at)
+                    VALUES (?, ?, ?, 'depends_on', ?, ?)
+                    """,
+                    (tenant, survivor_id, target, actor, to_db_timestamp(now)),
+                )
+        for link in conn.execute(
+            """
+            SELECT from_id FROM memory_links
+            WHERE tenant_id = ? AND to_id = ? AND relation = 'depends_on'
+            """,
+            (tenant, loser_id),
+        ).fetchall():
+            dependent = str(link["from_id"])
+            if dependent != survivor_id and not self._would_cycle(
+                conn, tenant, dependent, survivor_id
+            ):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_links
+                        (tenant_id, from_id, to_id, relation, created_by, created_at)
+                    VALUES (?, ?, ?, 'depends_on', ?, ?)
+                    """,
+                    (tenant, dependent, survivor_id, actor, to_db_timestamp(now)),
+                )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO memory_links
+                (tenant_id, from_id, to_id, relation, created_by, created_at)
+            VALUES (?, ?, ?, 'supersedes', ?, ?)
+            """,
+            (tenant, survivor_id, loser_id, actor, to_db_timestamp(now)),
+        )
+        retired = self._retire_memory(
+            conn,
+            tenant=tenant,
+            memory_id=loser_id,
+            status=MemoryStatus.INVALIDATED,
+            reason=f"merged into {survivor_id}",
+            actor=actor,
+            now=now,
+            superseded_by=survivor_id,
+        )
+        if retired is None:
+            return []
+        return self._cascade_invalidate(
+            conn,
+            tenant=tenant,
+            source_id=loser_id,
+            reason=f"dependency {loser_id} was merged",
+            actor=actor,
+            now=now,
         )
 
     def _insert_maintenance_row(

@@ -221,6 +221,66 @@ def test_maintenance_is_idempotent_and_rejectable(
         engram.apply_maintenance_proposal("tenant-a", first.proposals[0].id)
 
 
+def test_duplicate_merge_keeps_every_piece_of_evidence(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    first = engram.remember(
+        "tenant-a", "Billing deploys on Friday", source=source("one", source_id="s1")
+    )
+    engram.attach_evidence("tenant-a", first.id, source("two", source_id="s2"))
+    second = engram.remember(
+        "tenant-a", "billing  deploys on friday", source=source("three", source_id="s3")
+    )
+
+    report = engram.generate_maintenance_proposals(
+        "tenant-a", policy=RetentionPolicy(allow_merges=True)
+    )
+    proposal = report.proposals[0]
+    assert proposal.memory_ids == (first.id, second.id)
+
+    application = engram.apply_maintenance_proposal("tenant-a", proposal.id)
+
+    assert application.merged_ids == (second.id,)
+    evidence = engram.evidence("tenant-a", first.id)
+    assert {row.source_id for row in evidence} == {"s1", "s2", "s3"}
+    retired = engram.get("tenant-a", second.id)
+    assert retired.status is MemoryStatus.INVALIDATED
+    assert retired.superseded_by == first.id
+    assert engram.explain("tenant-a", first.id).supersedes[0].id == second.id
+
+
+def test_merge_is_blocked_by_an_explicit_contradiction(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    first = engram.remember("tenant-a", "Billing deploys on Friday", source=source("one"))
+    second = engram.remember("tenant-a", "Billing deploys on Friday", source=source("two"))
+    engram.link("tenant-a", first.id, second.id, relation="contradicts")
+
+    report = engram.generate_maintenance_proposals(
+        "tenant-a", policy=RetentionPolicy(allow_merges=True)
+    )
+
+    assert report.generated == 0
+
+
+def test_merge_repoints_dependents_to_the_survivor(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    survivor = engram.remember("tenant-a", "Billing deploys on Friday", source=source("one"))
+    loser = engram.remember("tenant-a", "Billing deploys on Friday", source=source("two"))
+    dependent = engram.remember("tenant-a", "The runbook mentions Friday", source=source("three"))
+    engram.link("tenant-a", dependent.id, loser.id)
+
+    report = engram.generate_maintenance_proposals(
+        "tenant-a", policy=RetentionPolicy(allow_merges=True)
+    )
+    engram.apply_maintenance_proposal("tenant-a", report.proposals[0].id)
+
+    explanation = engram.explain("tenant-a", dependent.id)
+    assert engram.get("tenant-a", dependent.id).status is MemoryStatus.ACTIVE
+    assert survivor.id in {memory.id for memory in explanation.depends_on}
+
+
 def test_maintenance_respects_tenant_isolation(
     engram: Engram, source: Callable[..., Source]
 ) -> None:
