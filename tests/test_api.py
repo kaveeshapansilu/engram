@@ -19,6 +19,7 @@ from engram.api import (
     create_app,
 )
 from engram.engine import Engram
+from engram.errors import StorageError
 
 TENANT_A = "tenant-a"
 TENANT_B = "tenant-b"
@@ -160,6 +161,57 @@ def test_read_only_token_cannot_write(client: TestClient) -> None:
 
     assert response.status_code == 403
     assert response.json()["detail"] == "missing write scope"
+
+
+def test_read_only_recall_does_not_move_access_counters(client: TestClient, engram: Engram) -> None:
+    created = client.post("/v1/memories", json=_payload(), headers=_headers(TOKEN_A))
+    memory_id = created.json()["id"]
+
+    recalled = client.post(
+        "/v1/recall", json={"query": "billing"}, headers=_headers(TOKEN_READ_ONLY)
+    )
+    assert recalled.status_code == 200
+    assert engram.get(TENANT_A, memory_id).access_count == 0
+
+    denied = client.post(
+        "/v1/recall",
+        json={"query": "billing", "track_access": True},
+        headers=_headers(TOKEN_READ_ONLY),
+    )
+    assert denied.status_code == 403
+    assert denied.json()["detail"] == "missing write scope"
+    assert engram.get(TENANT_A, memory_id).access_count == 0
+
+
+def test_recall_tracks_access_when_the_caller_has_write_scope(
+    client: TestClient, engram: Engram
+) -> None:
+    created = client.post("/v1/memories", json=_payload(), headers=_headers(TOKEN_A))
+    memory_id = created.json()["id"]
+
+    response = client.post(
+        "/v1/recall",
+        json={"query": "billing", "track_access": True},
+        headers=_headers(TOKEN_A),
+    )
+
+    assert response.status_code == 200
+    assert engram.get(TENANT_A, memory_id).access_count == 1
+
+
+def test_server_errors_do_not_echo_internal_details(
+    client: TestClient, engram: Engram, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(tenant_id: str) -> None:
+        raise StorageError("sqlite failed at /private/secret.db")
+
+    monkeypatch.setattr(engram, "stats", boom)
+
+    response = client.get("/v1/stats", headers=_headers(TOKEN_A))
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "StorageError", "detail": "internal error"}
+    assert "secret.db" not in response.text
 
 
 def test_forget_needs_confirmation_and_scope(client: TestClient) -> None:
@@ -453,6 +505,15 @@ def test_the_rate_limiter_refills_tokens() -> None:
     assert limiter.check("alice") >= 1
     now = 1.0
     assert limiter.check("alice") == 0
+
+
+def test_the_rate_limiter_keeps_its_key_table_bounded() -> None:
+    limiter = InMemoryRateLimiter(per_minute=60, burst=1, max_keys=8)
+
+    for index in range(100):
+        assert limiter.check(f"client-{index}") == 0
+
+    assert len(limiter._buckets) <= 8
 
 
 def test_concurrency_saturation_returns_503_not_a_queue() -> None:

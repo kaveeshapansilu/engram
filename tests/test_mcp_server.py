@@ -84,6 +84,8 @@ def test_read_memory_reports_the_validity_window(engram: Engram) -> None:
     assert not result.is_error
     assert result.structured_content["valid_from"] is not None
     assert result.structured_content["valid_to"] is None
+    assert result.structured_content["evidence"][0]["quote"] == "Billing deploys on Fridays"
+    assert result.structured_content["evidence"][0]["trust"] == "user"
 
 
 def test_server_is_bound_to_one_tenant(engram: Engram) -> None:
@@ -156,6 +158,7 @@ def test_tool_metadata_states_the_capability_boundaries(engram: Engram) -> None:
     assert tools["assemble_context"].annotations.read_only_hint is True
     assert tools["remember_memory"].annotations.read_only_hint is False
     assert tools["forget_memory"].annotations.destructive_hint is True
+    assert tools["forget_memory"].annotations.idempotent_hint is False
     for tool in tools.values():
         assert tool.description
         assert "tenant" not in tool.input_schema.get("properties", {})

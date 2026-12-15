@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -22,7 +22,7 @@ from mcp.types import ToolAnnotations
 
 from engram.context import ContextFormat, ContextPolicy
 from engram.engine import Engram
-from engram.models import Memory, Source, validate_tenant_id
+from engram.models import Evidence, Memory, Source, validate_tenant_id
 
 MAX_QUERY_CHARS = 10_000
 MAX_LIMIT = 50
@@ -59,6 +59,19 @@ def _memory_record(memory: Memory) -> dict[str, Any]:
         "occurred_at": memory.occurred_at.isoformat(),
         "updated_at": memory.updated_at.isoformat(),
     }
+
+
+def _evidence_records(evidence: Sequence[Evidence]) -> list[dict[str, Any]]:
+    return [
+        {
+            "source_kind": item.kind,
+            "source_id": item.source_id,
+            "quote": item.quote,
+            "trust": item.trust,
+            "observed_at": item.observed_at.isoformat(),
+        }
+        for item in evidence
+    ]
 
 
 def _source(kind: str, source_id: str, quote: str) -> Source:
@@ -111,15 +124,7 @@ def create_mcp_server(
                     "score": result.score,
                     "strategy": result.strategy,
                     "matched_terms": list(result.matched_terms),
-                    "evidence": [
-                        {
-                            "source_kind": item.kind,
-                            "source_id": item.source_id,
-                            "quote": item.quote,
-                            "trust": item.trust,
-                        }
-                        for item in result.evidence
-                    ],
+                    "evidence": _evidence_records(result.evidence),
                 }
                 for result in response.results
             ],
@@ -128,12 +133,14 @@ def create_mcp_server(
 
     def read_memory(memory_id: str) -> dict[str, Any]:
         """Read one memory, including its evidence and validity window."""
-        memory = engram.get(tenant, _clip(memory_id, 200, "memory_id"))
+        explanation = engram.explain(tenant, _clip(memory_id, 200, "memory_id"))
+        memory = explanation.memory
         return {
             **_memory_record(memory),
             "valid_from": memory.valid_from.isoformat() if memory.valid_from else None,
             "valid_to": memory.valid_to.isoformat() if memory.valid_to else None,
             "expires_at": memory.expires_at.isoformat() if memory.expires_at else None,
+            "evidence": _evidence_records(explanation.evidence),
         }
 
     def assemble_context(query: str, budget: int = 800, style: str = "plain") -> dict[str, Any]:
@@ -230,7 +237,7 @@ def create_mcp_server(
             server,
             forget_memory,
             annotations=ToolAnnotations(
-                read_only_hint=False, destructive_hint=True, idempotent_hint=True
+                read_only_hint=False, destructive_hint=True, idempotent_hint=False
             ),
         )
     return server

@@ -111,14 +111,20 @@ class InMemoryRateLimiter:
             return 0
         with self._lock:
             now = self._clock()
-            tokens, last = self._buckets.get(key, (self._capacity, now))
-            tokens = min(self._capacity, tokens + max(0.0, now - last) * self._rate)
+            bucket = self._buckets.pop(key, None)
+            if bucket is None:
+                # A new key starts full, so it never reaches the deny branch
+                # below. Evict here or a caller can grow the table without
+                # bound while every request is still allowed.
+                while len(self._buckets) >= self._max_keys:
+                    self._buckets.pop(next(iter(self._buckets)))
+                tokens, last = self._capacity, now
+            else:
+                tokens, last = bucket
+                tokens = min(self._capacity, tokens + max(0.0, now - last) * self._rate)
             if tokens >= 1.0:
                 self._buckets[key] = (tokens - 1.0, now)
                 return 0
-            if key not in self._buckets and len(self._buckets) >= self._max_keys:
-                oldest = next(iter(self._buckets))
-                del self._buckets[oldest]
             self._buckets[key] = (tokens, now)
             return max(1, math.ceil((1.0 - tokens) / self._rate))
 
@@ -221,7 +227,9 @@ class RecallRequest(BaseModel):
     exclude_conflicted: bool = False
     since: AwareDatetime | None = None
     until: AwareDatetime | None = None
-    track_access: bool = True
+    # Access tracking is a write. It stays off unless the principal has the
+    # write scope, so a read-only token cannot move counters through recall.
+    track_access: bool = False
 
 
 class ContextRequest(BaseModel):
@@ -364,9 +372,12 @@ def _install_error_handlers(app: FastAPI) -> None:
             if isinstance(exc, error_type):
                 status_code = mapped
                 break
+        # A 503 can carry a SQLite message or a provider URL. Keep the error
+        # class for logs and clients, drop the text at the boundary.
+        detail = "internal error" if status_code >= 500 else str(exc)
         return JSONResponse(
             status_code=status_code,
-            content={"error": type(exc).__name__, "detail": str(exc)},
+            content={"error": type(exc).__name__, "detail": detail},
         )
 
 
@@ -479,6 +490,8 @@ def _install_routes(app: FastAPI) -> None:
         tenant: TenantDep,
     ) -> RecallResponse:
         _require(principal, "read")
+        if payload.track_access:
+            _require(principal, "write")
         return engram.recall_with_diagnostics(
             tenant,
             payload.query,
