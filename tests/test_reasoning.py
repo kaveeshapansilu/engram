@@ -455,3 +455,29 @@ def test_invalid_limit_is_rejected(engram: Engram) -> None:
         engram.proposals("tenant-a", limit=0)
     with pytest.raises(InvalidInputError, match="unknown proposal status"):
         engram.proposals("tenant-a", status="maybe")
+
+
+def test_a_failed_apply_leaves_no_partial_resolution(
+    engram: Engram,
+    source: Callable[..., Source],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engram.remember("tenant-a", "Alice lives in London", source=source("London"))
+    engram.remember("tenant-a", "Alice lives in Berlin", source=source("Berlin"))
+    report = engram.generate_reasoning_proposals(
+        "tenant-a",
+        provider=_always(
+            ReasoningDecision(verdict="contradicts", confidence=0.6, rationale="conflict")
+        ),
+    )
+    proposal = report.proposals[0]
+
+    def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected failure")
+
+    monkeypatch.setattr(engram, "_update_proposal_row", explode)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        engram.apply_proposal("tenant-a", proposal.id)
+
+    assert engram.contradictions("tenant-a") == []
+    assert engram.get_proposal("tenant-a", proposal.id).status is (ReasoningProposalStatus.PENDING)

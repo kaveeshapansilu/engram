@@ -293,3 +293,39 @@ def test_unpinned_concurrent_revisions_retry_instead_of_losing_one(
 
         assert versions == [2, 3]
         assert instance.get("tenant-a", memory.id).version == 3
+
+
+def test_concurrent_proposal_apply_resolves_once(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    from engram import CallableReasoningProvider, ReasoningDecision
+
+    engram.remember("tenant-a", "Alice lives in London", source=source("London"))
+    engram.remember("tenant-a", "Alice lives in Berlin", source=source("Berlin"))
+    report = engram.generate_reasoning_proposals(
+        "tenant-a",
+        provider=CallableReasoningProvider(
+            name="scripted",
+            model="v1",
+            propose=lambda request: ReasoningDecision(
+                verdict="contradicts",
+                confidence=0.7,
+                rationale="different city",
+            ),
+        ),
+    )
+    proposal = report.proposals[0]
+    barrier = Barrier(2)
+
+    def worker(_: int) -> bool:
+        barrier.wait()
+        application = engram.apply_proposal("tenant-a", proposal.id)
+        return application.resolution is not None or application.contradiction_created
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(worker, range(2)))
+
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 1
+    assert len(engram.contradictions("tenant-a")) == 1
+    assert engram.stats("tenant-a").pending_proposals == 0
