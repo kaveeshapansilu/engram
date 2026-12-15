@@ -644,3 +644,75 @@ def test_a_recalled_low_relevance_parent_still_joins_as_support(
     assert package.items[1].role == "dependency"
     assert package.items[1].dependency_of == child.id
     assert all(exclusion.memory_id != parent.id for exclusion in package.excluded)
+
+
+def test_query_coverage_drops_a_same_attribute_distractor(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    gold = engram.remember(
+        "tenant-a",
+        "The billing database is in eu-west-1",
+        source=source("billing database region", source_id="gold"),
+        tags=("billing", "database"),
+    )
+    distractor = engram.remember(
+        "tenant-a",
+        "The analytics database is in us-east-1",
+        source=source("analytics database region", source_id="distractor"),
+        tags=("analytics", "database"),
+    )
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "which region hosts the billing database",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=300, min_relevance=0.5),
+    )
+
+    selected = {item.memory.id for item in package.items}
+    assert gold.id in selected
+    assert distractor.id not in selected
+
+
+def test_a_partial_but_relevant_match_survives_the_coverage_discount(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The billing database is in eu-west-1",
+        source=source("billing database", source_id="partial"),
+        tags=("billing", "database"),
+    )
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "billing database region",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=300, min_relevance=0.5),
+    )
+
+    assert memory.id in {item.memory.id for item in package.items}
+
+
+def test_coverage_discount_can_be_disabled(engram: Engram, source: Callable[..., Source]) -> None:
+    engram.remember(
+        "tenant-a",
+        "The billing database is in eu-west-1",
+        source=source("billing database region", source_id="gold"),
+        tags=("billing", "database"),
+    )
+    distractor = engram.remember(
+        "tenant-a",
+        "The analytics database is in us-east-1",
+        source=source("analytics database region", source_id="distractor"),
+        tags=("analytics", "database"),
+    )
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "which region hosts the billing database",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=300, min_relevance=0.5, coverage_exponent=0.0),
+    )
+
+    assert distractor.id in {item.memory.id for item in package.items}

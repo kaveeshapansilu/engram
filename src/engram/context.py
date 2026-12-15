@@ -241,6 +241,11 @@ class ContextPolicy(BaseModel):
     dependency_depth: int = Field(default=1, ge=0, le=3)
     min_score: float = Field(default=0.0, ge=0.0, le=100.0)
     min_relevance: float = Field(default=0.0, ge=0.0, le=1.0)
+    # A BM25 score does not punish a result for matching only the common words
+    # in a query. Coverage discounts the normalized score by the fraction of
+    # query terms the memory actually contains. The square root keeps a partial
+    # but useful memory competitive; 0.0 disables the discount.
+    coverage_exponent: float = Field(default=0.5, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_policy(self) -> ContextPolicy:
@@ -356,9 +361,13 @@ def score_memory(
     evidence: Sequence[Evidence],
     policy: ContextPolicy,
     now: datetime,
+    coverage: float = 1.0,
 ) -> ContextScore:
     relevance = max(0.0, relevance_raw) / max_relevance if max_relevance > 0.0 else 0.0
     relevance = min(1.0, relevance)
+    if policy.coverage_exponent > 0.0:
+        bounded = min(1.0, max(0.0, coverage))
+        relevance *= bounded**policy.coverage_exponent
     fresh = freshness(memory, policy=policy, now=now)
     support = evidence_support(evidence)
     access = min(1.0, math.log1p(memory.access_count) / math.log1p(10.0))

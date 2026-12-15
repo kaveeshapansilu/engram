@@ -3702,6 +3702,7 @@ class Engram:
         candidates = self._context_candidates_from_results(
             response.results,
             relevance={result.memory.id: result.score for result in response.results},
+            coverage=self._query_coverage(query, response.results),
             policy=selected,
             now=now,
         )
@@ -3789,6 +3790,7 @@ class Engram:
         candidates = self._context_candidates_from_results(
             results,
             relevance=merged_scores,
+            coverage=self._query_coverage(task, results),
             policy=selected,
             now=now,
         )
@@ -3809,6 +3811,7 @@ class Engram:
         relevance: dict[str, float],
         policy: ContextPolicy,
         now: datetime,
+        coverage: dict[str, float] | None = None,
     ) -> list[ContextCandidate]:
         max_relevance = max(relevance.values(), default=0.0)
         return [
@@ -3821,11 +3824,21 @@ class Engram:
                     evidence=result.evidence,
                     policy=policy,
                     now=now,
+                    coverage=(coverage or {}).get(result.memory.id, 1.0),
                 ),
                 evidence=result.evidence,
             )
             for result in results
         ]
+
+    def _query_coverage(self, query: str, results: Sequence[RecallResult]) -> dict[str, float]:
+        terms = query_terms(query)
+        return {
+            result.memory.id: exact_term_coverage(
+                terms, f"{result.memory.content} {' '.join(result.memory.tags)}"
+            )
+            for result in results
+        }
 
     def _pack_with_dependencies(
         self,
