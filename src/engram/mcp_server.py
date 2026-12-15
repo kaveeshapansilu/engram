@@ -12,6 +12,8 @@ on it.
 
 from __future__ import annotations
 
+import argparse
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -259,3 +261,36 @@ def serve_stdio(
             allow_forget=allow_forget,
         )
         server.run("stdio")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="engram-mcp",
+        description="Serve one Engram tenant over MCP stdio",
+    )
+    parser.add_argument(
+        "--db",
+        default=os.environ.get("ENGRAM_DB", "engram.db"),
+        help="SQLite path (default: $ENGRAM_DB or engram.db)",
+    )
+    parser.add_argument(
+        "--tenant",
+        default=os.environ.get("ENGRAM_TENANT"),
+        help="tenant this process serves; required",
+    )
+    parser.add_argument("--read-only", action="store_true", help="do not expose write tools")
+    parser.add_argument(
+        "--allow-forget",
+        action="store_true",
+        help="expose the hard-delete tool; off by default",
+    )
+    args = parser.parse_args(argv)
+    if not args.tenant:
+        parser.error("--tenant or ENGRAM_TENANT is required")
+    serve_stdio(
+        args.db,
+        args.tenant,
+        allow_writes=not args.read_only,
+        allow_forget=args.allow_forget,
+    )
+    return 0

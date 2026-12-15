@@ -23,6 +23,7 @@ dependencies = ["pydantic>=2.10,<3"]
 
 [project.scripts]
 engram = "engram.cli:main"
+engram-mcp = "engram.mcp_server:main"
 
 [project.optional-dependencies]
 fast = ["numpy>=1.26"]
