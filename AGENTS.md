@@ -80,6 +80,19 @@ framework unless both were run under equivalent conditions.
 
 ## Commits and pushing
 
+- Break features into small, independently verifiable tasks before coding. Commit
+  each completed task as soon as its targeted checks pass, not at the end of a
+  subsystem.
+- Inspect `git diff` before staging. Use selective staging when unrelated changes
+  share the working tree.
+- Keep directly dependent implementation and tests in the same commit. Separate
+  independent interfaces, algorithms, migrations, validation, fixes,
+  optimizations, regression tests and documentation.
+- Run targeted tests per commit and the full four-check suite at milestone
+  boundaries. Do not spend a full-suite run on a one-line commit that has a
+  narrower test.
+- Do not squash independently meaningful commits, rewrite published history or
+  invent commits to hit a quota. Commit real work only.
 - Commit messages are lowercase, short, imperative and developer-native:
   `fix stale dependency traversal`, not `Fixed the issue with dependencies!`
 - Commit real work. No empty, ceremonial or backdated commits.
