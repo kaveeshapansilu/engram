@@ -1,0 +1,59 @@
+name: release-build
+
+# Builds and verifies artifacts. It never publishes, uploads a release or pushes
+# an image. Publishing is a manual maintainer step.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - name: Build wheel and sdist
+        run: uv build
+      - name: Check distribution metadata
+        run: uvx twine check dist/*
+      - name: Verify tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python - "${{ github.ref_name }}" <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          tag = sys.argv[1].lstrip("v")
+          wheel = next(pathlib.Path("dist").glob("*.whl"))
+          with zipfile.ZipFile(wheel) as archive:
+              version = next(
+                  name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+              )
+              text = archive.read(version).decode()
+          packaged = next(
+              line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("Version: ")
+          )
+          if packaged != tag:
+              raise SystemExit(f"tag {tag} does not match package version {packaged}")
+          PY
+      - name: Install the wheel in a clean environment
+        run: |
+          uv venv /tmp/release-venv
+          uv pip install --python /tmp/release-venv/bin/python dist/*.whl
+          /tmp/release-venv/bin/python -c "import engram; print(engram.__version__)"
+          /tmp/release-venv/bin/engram --help > /dev/null
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: engram-memory-dist
+          path: dist/
+          if-no-files-found: error

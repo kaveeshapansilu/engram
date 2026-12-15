@@ -247,9 +247,77 @@ and the wheel installs and runs with only Pydantic and SQLite. The image starts
 only with an auth file, answers `/healthz`, returns 401 without a token and 200
 with one.
 
-Not done: token rotation or a user database, OAuth, rate limiting, TLS
-termination, a published image or package, and MCP resources or prompts. The MCP
-extra targets the 2.x SDK only.
+Not done: token rotation or a user database, OAuth, TLS termination, a published
+image or package, and MCP resources or prompts. The MCP extra targets the 2.x SDK
+only. Rate limiting landed in M6.1.
+
+## M6.1: Adapter and context hardening (done)
+
+- Measure the request body limit on received and chunked bytes, not just a
+  declared `Content-Length`, and test malformed and interrupted bodies
+- Review authentication, scope checks, tenant resolution and destructive
+  safeguards under the HTTP and MCP adapters
+- Add a relevance floor to context selection without filtering dependency
+  support, and a tokenizer adapter that does not add a tokenizer dependency
+- Add a context holdout split so filtering is not tuned and reported on the same
+  rows
+- Verify maintenance, evidence, deletion and MCP tool metadata with regression
+  tests
+
+Acceptance: the body limit applies to what arrives, a low-relevance parent can
+still appear as support, and the context evaluation reports dev and holdout
+separately.
+
+## M7: Production essentials (done)
+
+- Configurable body, concurrency and per-principal rate limits, with failed
+  authentication attempts limited separately
+- Documented single-process and multi-process limits instead of pretending the
+  in-memory bucket is global
+- `/readyz` plus `Engram.ping()` for readiness without a write
+- Online `Engram.backup()` and an `engram backup` CLI command
+- Deployment notes for TLS, reverse proxies, shutdown, backup, restore and
+  migrations
+- Build checks that keep the base install lightweight
+
+Acceptance: the service fails closed without an auth file, refuses oversized and
+over-capacity requests with honest status codes, reports readiness, and can take
+a snapshot without stopping writers.
+
+Not done: distributed rate limiting, automatic token rotation, a metrics
+endpoint, a TLS listener and a published container image.
+
+## M8: Evaluation (done, with limits)
+
+- One reproducible suite over the existing write, retrieval, reasoning and graph
+  benchmarks
+- Deterministic capability checks for temporal validity, contradictions,
+  dependency invalidation, evidence, maintenance, deletion, context, unanswerable
+  queries and tenant isolation
+- Separate tuning, evaluation and holdout rows where the fixtures support them
+- Documented opt-in real-model evaluation, with no paid inference or large
+  downloads in the default path
+
+Acceptance: `benchmarks/suite.py --quick` runs offline, a failed capability check
+is visible, and the documentation says which numbers are measured and which are
+not.
+
+Not done: LoCoMo, LongMemEval, hosted-model evaluation, a calibrated relevance
+threshold and an independent comparison against another framework. No model was
+run for this candidate.
+
+## M9: Alpha release candidate (prepared, not publishable)
+
+- Version `0.3.0a1`, a changelog, public API docs, deployment and security docs,
+  dependency attribution and a release checklist
+- Build-only release workflow with wheel and sdist checks, no publishing
+- Clean-install tests for the base wheel, the extras and the sdist
+
+Acceptance: the candidate can be built, installed and exercised from an artifact.
+
+Blockers: the `engram-memory` distribution name is already taken on PyPI, no
+real-model evaluation was run, and there was no external security review. See
+`RELEASE_CHECKLIST.md`. The repository stays private and nothing was published.
 
 ## Not planned
 
