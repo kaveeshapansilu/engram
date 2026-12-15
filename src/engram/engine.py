@@ -63,6 +63,7 @@ from engram.models import (
     IngestionReport,
     LinkRelation,
     Memory,
+    MemoryExplanation,
     MemoryKind,
     MemoryPatch,
     MemoryStats,
@@ -1880,6 +1881,109 @@ class Engram:
             if row is None:
                 raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
             return self._memory_from_row(row)
+
+    def explain(
+        self,
+        tenant_id: str,
+        memory_id: str,
+        *,
+        audit_limit: int = 20,
+    ) -> MemoryExplanation:
+        """Return the evidence, history, links, proposals and audit for a memory.
+
+        This is an inspection API, not a second source of truth. It reads the
+        same rows the write path wrote and performs no inference.
+        """
+        tenant = self._tenant(tenant_id)
+        memory_id = self._memory_id(memory_id)
+        audit_limit = self._limit(audit_limit, maximum=200)
+        with self._db.read() as conn:
+            row = self._fetch_memory_row(conn, tenant, memory_id)
+            if row is None:
+                raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
+            memory = self._memory_from_row(row)
+            evidence = self._evidence_for(conn, tenant, memory_id)
+            version_rows = conn.execute(
+                """
+                SELECT * FROM memory_versions
+                WHERE tenant_id = ? AND memory_id = ?
+                ORDER BY version ASC
+                """,
+                (tenant, memory_id),
+            ).fetchall()
+            link_rows = conn.execute(
+                """
+                SELECT * FROM memory_links
+                WHERE tenant_id = ? AND (from_id = ? OR to_id = ?)
+                ORDER BY relation ASC, from_id ASC, to_id ASC
+                """,
+                (tenant, memory_id, memory_id),
+            ).fetchall()
+            counterpart_ids = {
+                str(link["to_id"]) if str(link["from_id"]) == memory_id else str(link["from_id"])
+                for link in link_rows
+            }
+            related = self._fetch_memory_rows(conn, tenant, sorted(counterpart_ids))
+            proposal_rows = conn.execute(
+                """
+                SELECT * FROM reasoning_proposals
+                WHERE tenant_id = ? AND (left_id = ? OR right_id = ?)
+                ORDER BY created_at DESC, id DESC
+                LIMIT 50
+                """,
+                (tenant, memory_id, memory_id),
+            ).fetchall()
+            audit_rows = conn.execute(
+                """
+                SELECT * FROM audit_events
+                WHERE tenant_id = ? AND memory_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (tenant, memory_id, audit_limit),
+            ).fetchall()
+
+        groups: dict[str, list[Memory]] = {
+            "depends_on": [],
+            "dependents": [],
+            "supporters": [],
+            "supports": [],
+            "contradictions": [],
+            "supersedes": [],
+            "superseded_by": [],
+        }
+        for link in link_rows:
+            from_id = str(link["from_id"])
+            to_id = str(link["to_id"])
+            other_id = to_id if from_id == memory_id else from_id
+            other = related.get(other_id)
+            if other is None:
+                continue
+            relation = str(link["relation"])
+            if relation == LinkRelation.DEPENDS_ON.value:
+                groups["depends_on" if from_id == memory_id else "dependents"].append(other)
+            elif relation == LinkRelation.SUPPORTS.value:
+                groups["supports" if from_id == memory_id else "supporters"].append(other)
+            elif relation == LinkRelation.SUPERSEDES.value:
+                groups["supersedes" if from_id == memory_id else "superseded_by"].append(other)
+            elif relation == LinkRelation.CONTRADICTS.value:
+                groups["contradictions"].append(other)
+
+        superseded_by = groups["superseded_by"][0] if groups["superseded_by"] else None
+        return MemoryExplanation(
+            memory=memory,
+            evidence=evidence,
+            versions=tuple(self._version_from_row(item) for item in version_rows),
+            depends_on=tuple(groups["depends_on"]),
+            dependents=tuple(groups["dependents"]),
+            supporters=tuple(groups["supporters"]),
+            supports=tuple(groups["supports"]),
+            contradictions=tuple(groups["contradictions"]),
+            supersedes=tuple(groups["supersedes"]),
+            superseded_by=superseded_by,
+            proposals=tuple(self._proposal_from_row(item) for item in proposal_rows),
+            audit=tuple(self._audit_from_row(item) for item in audit_rows),
+        )
 
     def recall(
         self,

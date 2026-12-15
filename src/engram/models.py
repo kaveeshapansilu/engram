@@ -766,3 +766,29 @@ class ProposalApplication(BaseModel):
     resolution: Resolution | None = None
     contradiction_created: bool = False
     affected_ids: tuple[str, ...] = ()
+
+
+class MemoryExplanation(BaseModel):
+    """Everything needed to answer "why does Engram believe this?".
+
+    The links are directional and use the same semantics as the write API.
+    ``depends_on`` are parents, ``dependents`` are children, ``supporters`` are
+    memories that corroborate this one, and ``contradictions`` are unresolved
+    pairs. History and proposals are included because a current row is the end of
+    a decision process, not the whole process.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    memory: Memory
+    evidence: tuple[Evidence, ...]
+    versions: tuple[MemoryVersion, ...]
+    depends_on: tuple[Memory, ...] = ()
+    dependents: tuple[Memory, ...] = ()
+    supporters: tuple[Memory, ...] = ()
+    supports: tuple[Memory, ...] = ()
+    contradictions: tuple[Memory, ...] = ()
+    supersedes: tuple[Memory, ...] = ()
+    superseded_by: Memory | None = None
+    proposals: tuple[ReasoningProposal, ...] = ()
+    audit: tuple[AuditEvent, ...] = ()
