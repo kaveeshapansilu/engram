@@ -146,3 +146,16 @@ def test_health_reports_counts(engram: Engram) -> None:
     assert not result.is_error
     assert result.structured_content["stats"]["total"] == 1
     assert result.structured_content["health"]["active"] == 1
+
+
+def test_tool_metadata_states_the_capability_boundaries(engram: Engram) -> None:
+    server = create_mcp_server(engram, "tenant-a", allow_forget=True)
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+
+    assert tools["recall_memory"].annotations.read_only_hint is True
+    assert tools["assemble_context"].annotations.read_only_hint is True
+    assert tools["remember_memory"].annotations.read_only_hint is False
+    assert tools["forget_memory"].annotations.destructive_hint is True
+    for tool in tools.values():
+        assert tool.description
+        assert "tenant" not in tool.input_schema.get("properties", {})
