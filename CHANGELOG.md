@@ -114,6 +114,8 @@ packaging. The package and container image are not published.
   273 ms; cycle detection is unchanged for edges that could close a loop.
 - `stats()` reports pending and stale maintenance proposals.
 - `stats()` reports pending and stale reasoning proposals.
+- The reasoning benchmark applies proposals in fixture-key order, so the applied
+  and stale counts no longer depend on the process hash seed.
 - The labeled retrieval fixture gives the old office claim a closed validity
   window, so `outdated` is no longer an expected failure.
 

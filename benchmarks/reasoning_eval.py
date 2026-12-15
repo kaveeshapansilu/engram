@@ -408,7 +408,9 @@ def _no_validity_report() -> dict[str, Any]:
         }
 
 
-def _run_proposals(engram: Engram, provider: CallableReasoningProvider) -> dict[str, Any]:
+def _run_proposals(
+    engram: Engram, provider: CallableReasoningProvider, ids: dict[str, str]
+) -> dict[str, Any]:
     started = time.perf_counter()
     report = engram.generate_reasoning_proposals("eval", provider=provider)
     generated_ms = (time.perf_counter() - started) * 1_000
@@ -417,7 +419,18 @@ def _run_proposals(engram: Engram, provider: CallableReasoningProvider) -> dict[
     supersessions = 0
     contradictions = 0
     started = time.perf_counter()
-    for proposal in report.proposals:
+    # Candidate generation walks a set of ids, and proposal ids are random
+    # UUIDs. Applying in that order makes the stale count depend on the hash
+    # seed. Sort by the fixture key so the benchmark output is reproducible.
+    key_by_id = {memory.id: key for key, memory in ids.items()}
+    ordered = sorted(
+        report.proposals,
+        key=lambda proposal: (
+            key_by_id.get(proposal.left_id, proposal.left_id),
+            key_by_id.get(proposal.right_id, proposal.right_id),
+        ),
+    )
+    for proposal in ordered:
         try:
             application = engram.apply_proposal("eval", proposal.id)
         except ConflictError:
@@ -456,7 +469,7 @@ def run() -> dict[str, Any]:
             memories = [engram.get("eval", ids[item.key].id) for item in _memories()]
             candidates = _candidate_report(memories, ids, max_candidates=50)
             heuristic = _heuristic_report(memories, ids)
-            proposals = _run_proposals(engram, _oracle_provider(ids, _pair_index()))
+            proposals = _run_proposals(engram, _oracle_provider(ids, _pair_index()), ids)
             temporal = _temporal_report(engram, ids)
             stats = engram.stats("eval").model_dump(mode="json")
 
