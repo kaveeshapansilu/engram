@@ -243,12 +243,20 @@ def _hard_split(text: str, start: int, end: int, max_chars: int) -> list[tuple[i
     return pieces
 
 
-def chunk_text(text: str, *, max_chars: int = MAX_CHUNK_CHARS) -> tuple[TextChunk, ...]:
+def chunk_text(
+    text: str,
+    *,
+    max_chars: int = MAX_CHUNK_CHARS,
+    max_chunks: int | None = None,
+) -> tuple[TextChunk, ...]:
     """Split text on paragraphs, then sentences, then whitespace.
 
     Offsets let the pipeline record where a quote came from. Chunking is
     deterministic, so re-ingesting the same document produces the same chunk ids
     and the idempotency keys still match.
+
+    ``max_chunks`` aborts while chunking rather than after. A document made of
+    thousands of tiny paragraphs should not build a huge list just to be refused.
     """
     if not isinstance(text, str):
         raise ValueError("text must be a string")
@@ -256,6 +264,10 @@ def chunk_text(text: str, *, max_chars: int = MAX_CHUNK_CHARS) -> tuple[TextChun
         raise ValueError("text must not be empty")
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars < 200:
         raise ValueError("max_chars must be an integer of at least 200")
+    if max_chunks is not None and (
+        not isinstance(max_chunks, int) or isinstance(max_chunks, bool) or max_chunks < 1
+    ):
+        raise ValueError("max_chunks must be a positive integer or None")
 
     units: list[tuple[int, int]] = []
     for start, end in _paragraph_spans(text):
@@ -274,18 +286,26 @@ def chunk_text(text: str, *, max_chars: int = MAX_CHUNK_CHARS) -> tuple[TextChun
         elif end - current_start <= max_chars:
             current_end = end
         else:
-            _append_chunk(text, chunks, current_start, current_end)
+            _append_chunk(text, chunks, current_start, current_end, max_chunks)
             current_start, current_end = start, end
     if current_start is not None:
-        _append_chunk(text, chunks, current_start, current_end)
+        _append_chunk(text, chunks, current_start, current_end, max_chunks)
     return tuple(chunks)
 
 
-def _append_chunk(text: str, chunks: list[TextChunk], start: int, end: int) -> None:
+def _append_chunk(
+    text: str,
+    chunks: list[TextChunk],
+    start: int,
+    end: int,
+    max_chunks: int | None,
+) -> None:
     raw = text[start:end]
     body = raw.strip()
     if not body:
         return
+    if max_chunks is not None and len(chunks) >= max_chunks:
+        raise ValueError(f"text produces more than {max_chunks} chunks")
     leading = len(raw) - len(raw.lstrip())
     trailing = len(raw) - len(raw.rstrip())
     chunks.append(

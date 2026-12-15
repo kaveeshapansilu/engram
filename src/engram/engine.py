@@ -2412,11 +2412,10 @@ class Engram:
         max_candidates: int,
     ) -> list[_ChunkExtraction]:
         extractor, _, _ = self._extraction_identity()
-        chunks = chunk_text(text)
-        if len(chunks) > MAX_CHUNKS:
-            raise InvalidInputError(
-                f"document splits into {len(chunks)} chunks; the limit is {MAX_CHUNKS}"
-            )
+        try:
+            chunks = chunk_text(text, max_chunks=MAX_CHUNKS)
+        except ValueError as exc:
+            raise InvalidInputError(str(exc)) from exc
         results: list[_ChunkExtraction] = []
         for chunk in chunks:
             chunk_source = self._chunk_source_id(source_id, chunk.index)

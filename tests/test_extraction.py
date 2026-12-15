@@ -453,3 +453,11 @@ def test_ingest_key_is_stable_across_sources_and_processes(tmp_path: Path) -> No
         assert second.duplicates == 1
         assert second.memory_ids == ()
         assert instance.get("tenant-a", first.memory_ids[0]).idempotency_key is not None
+
+
+def test_chunk_limit_is_enforced_while_chunking() -> None:
+    text = "\n\n".join(
+        f"Paragraph {index} about billing deployments. " + "detail " * 40 for index in range(50)
+    )
+    with pytest.raises(ValueError, match="more than 2 chunks"):
+        chunk_text(text, max_chunks=2)
