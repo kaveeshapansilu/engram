@@ -1,0 +1,9 @@
+{
+  "tokens": {
+    "replace-this-with-a-long-random-token": {
+      "subject": "alice",
+      "tenant_id": "user:alice",
+      "scopes": ["read", "write", "maintain"]
+    }
+  }
+}

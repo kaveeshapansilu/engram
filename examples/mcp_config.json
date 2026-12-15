@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "engram": {
+      "command": "engram-mcp",
+      "args": [
+        "--db",
+        "/absolute/path/to/engram.db",
+        "--tenant",
+        "user:alice",
+        "--read-only"
+      ]
+    }
+  }
+}
