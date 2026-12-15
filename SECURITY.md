@@ -124,6 +124,34 @@ nothing anywhere. A caller that wraps a hosted API owns that API's data boundary
 memory content leaves the process only because the caller's provider sends it.
 Do not put provider credentials in Engram's database or audit events.
 
+## Reasoning providers
+
+A `ReasoningProvider` is caller-supplied and untrusted. It receives two bounded
+memory snapshots plus evidence summaries; it does not receive a database handle,
+tenant-wide query access or a free-form instruction channel. Its output is parsed
+as a strict typed decision. It may name only the two memories it was shown, may
+not add fields and must supply a rationale. A decision is stored as a proposal,
+not applied in place.
+
+Proposal generation runs outside the write transaction, so a slow provider cannot
+hold SQLite's write lock. Storage re-reads both memories and drops the pair if
+either changed. Applying a proposal re-checks the stored base versions in one
+transaction. If either moved, the proposal is marked stale and the application
+raises `ConflictError` rather than writing against content the provider never saw.
+
+A proposal cannot silently retire a memory. Supersession requires both sides to
+be active, a winner that does not start earlier and a winner whose best trust
+level and evidence count are not weaker than the loser's. Contradiction proposals
+only add a `contradicts` link. `consistent` and `insufficient_evidence` change
+nothing. Every proposal, application, rejection, stale mark and retained
+dependency is audited with ids, not memory text.
+
+Provider failures are reported as an error type and a pair id. The message,
+prompt, raw provider output and any credentials are not copied into the report,
+proposal detail or audit event. Do not put credentials in a provider's `name` or
+`model`; they are stored and returned. As with embeddings, the caller owns the
+provider's data boundary and must not log raw requests or responses.
+
 ## Secrets
 
 The core does not read environment variables for credentials and does not make

@@ -28,6 +28,13 @@ the hybrid database produces the same quality numbers. The typo set measures
 character overlap from the hashing embedder, not semantic understanding. Do not
 quote it as a paraphrase result.
 
+Reasoning or graph changes need the other two benchmarks:
+
+```bash
+uv run python benchmarks/reasoning_eval.py --repeats 5
+uv run python benchmarks/graph_bench.py --sizes 100,500,1000 --repeats 3
+```
+
 Do not commit benchmark output. Report methodology and numbers in the pull
 request. If a change makes retrieval slower or the fallback drift, say so.
 

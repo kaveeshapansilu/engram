@@ -72,15 +72,73 @@ identifiers losing to prefix neighbours, and provider outages taking recall down
 
 ### Known limits
 
-- `outdated` is expected to fail. Without a supersession rule, an old and a new
-  fact are both legitimate matches. The label records the failure instead of
-  hiding it.
+- `outdated` now passes because the old office claim has a closed validity
+  window. Retrieval must still be given a validity window or an explicit
+  supersession; Engram does not infer that a newer memory replaces an older one.
 - The `no_answer` query returns candidates under hashing and semantic retrieval
   because `min_similarity` defaults to 0.0. Retrieval scores are not calibrated
   confidence values. Callers that need to reject weak matches should set a
   threshold and measure it.
 - One embedding model is not a survey. Real memory benchmarks (LoCoMo,
   LongMemEval) remain unrun.
+
+## Reasoning evaluation
+
+`reasoning_eval.py` evaluates candidate generation, the deterministic heuristic
+classifier, the proposal/apply pipeline and temporal retrieval on a labelled
+fixture. It is small enough to inspect and separate from retrieval quality.
+
+```bash
+uv run python benchmarks/reasoning_eval.py --repeats 5
+```
+
+The fixture has 15 memories and 6 labelled pairs: 4 conflicts, 2 consistent
+paraphrases, plus one deliberately unlabelled candidate. Candidate generation is
+scored against the pairs that should reach a provider. The heuristic provider is
+scored against the conflict label. An oracle provider, driven by the labels,
+exercises proposal generation and application; it is an upper bound on the
+pipeline, not a model result.
+
+The temporal check covers two cases: explicit validity windows with `as_of`, and
+the pre-M3 case where two active claims have no window and an explicit
+supersession is required. The second case is why `supersede()` exists.
+
+Reported metrics:
+
+- candidate precision, recall, true/false positives and latency
+- heuristic decision precision and recall
+- proposals generated, applied, superseded, contradictions created and pending
+- retrieval violations before and after supersession, and historical recall
+- proposal generation and application latency
+
+No model was run. The heuristic baseline is not evidence that an LLM classifies
+contradictions well, and the fixture is too small to support a general claim.
+
+## Dependency graph benchmark
+
+`graph_bench.py` measures cascading invalidation and dependency reassessment on
+generated graphs.
+
+```bash
+uv run python benchmarks/graph_bench.py --sizes 100,500,1000 --repeats 3
+```
+
+Shapes:
+
+- `chain`: each node depends on the previous one, the worst case for depth
+- `star`: one root with N direct children, the worst case for fan-out
+- `star-support`: each child also depends on an active alternative parent, so the
+  cascade should retain every child
+
+Each run uses a fresh database. Build time is reported separately from the
+traversal operation. Rows include invalidated, retained and retired counts, so a
+fast but wrong result is visible.
+
+At 1,000 nodes, the measured medians on this machine were 474 ms for a chain
+invalidation, 619 ms for a star invalidation, and 423 ms for a star with
+alternative support. Chain insertion is much slower than star insertion because
+the cycle check walks the target's descendants on every edge; the benchmark
+shows the cost instead of hiding it.
 
 ## Where the latency goes
 

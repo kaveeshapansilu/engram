@@ -40,6 +40,7 @@ type error is not done.
 - `src/engram/db.py`: connection, pragmas, migrations
 - `src/engram/embeddings.py`: provider protocol, hashing embedder, vector math
 - `src/engram/retrieval.py`: query construction and scoring
+- `src/engram/reasoning.py`: contradiction candidates, provider protocol, decision validation
 - `src/engram/migrations/`: append-only SQL migrations
 - `tests/`: behavior, isolation, concurrency and properties
 - `ARCHITECTURE.md`: why the pieces exist
@@ -97,8 +98,8 @@ accounts or external services on the project's behalf.
 
 ## Current state
 
-The foundation engine, M1 hybrid retrieval and M2 evidence-backed extraction and
-ingestion are implemented and tested. Consolidation, a server, MCP and a
-dashboard are not. The vector scan is exact and intentionally unindexed. Check
-`ROADMAP.md` before starting work and update this file only when the invariants
-change.
+The foundation engine, M1 hybrid retrieval, M2 evidence-backed extraction and
+ingestion, and M3 temporal and reasoning layers are implemented and tested.
+Consolidation, a server, MCP and a dashboard are not. The vector scan is exact
+and intentionally unindexed. Check `ROADMAP.md` before starting work and update
+this file only when the invariants change.

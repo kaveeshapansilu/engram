@@ -29,6 +29,23 @@ Retrieval hardening and evidence-backed extraction. The package is not published
 - Quote-existence, content-support and reserved-metadata checks before any write
 - `trust` on evidence (schema version 4), derived from the source kind and
   overridable at ingestion
+- `valid_from`, `valid_to` and `superseded_by` on memories and versions (schema
+  version 5), with `as_of` recall and explicit `supersede()`
+- `supersedes` and `supports` link relations; cycle checks now apply only to
+  `depends_on`
+- `ReasoningProvider`, `CallableReasoningProvider` and a conservative
+  `HeuristicReasoningProvider`
+- Deterministic contradiction candidate generation in `generate_candidates()`
+- Reviewable reasoning proposals (schema version 6) with
+  `generate_reasoning_proposals()`, `proposals()`, `get_proposal()`,
+  `apply_proposal()` and `reject_proposal()`
+- Stale-version protection, per-snapshot idempotency keys and transactional
+  application for proposals
+- `reassess_dependents()` and alternative `depends_on`/`supports` justification
+  during cascading invalidation
+- `explain()` returning evidence, versions, links, proposals and audit for one
+  memory
+- `benchmarks/reasoning_eval.py` and `benchmarks/graph_bench.py`
 
 ### Changed
 
@@ -42,6 +59,11 @@ Retrieval hardening and evidence-backed extraction. The package is not published
   produce identical order across runs.
 - Exact token coverage boosts literal matches over prefix neighbours, and
   reciprocal rank fusion accepts optional weights.
+- Cascading invalidation now keeps a dependent when another active parent or a
+  `supports` edge survives, and audits the retention.
+- `stats()` reports pending and stale reasoning proposals.
+- The labeled retrieval fixture gives the old office claim a closed validity
+  window, so `outdated` is no longer an expected failure.
 
 ### Fixed
 
@@ -49,6 +71,14 @@ Retrieval hardening and evidence-backed extraction. The package is not published
   instead of failing the whole recall.
 - Vectors whose content hash no longer matches the memory are excluded from the
   semantic candidate list and counted as stale.
+
+### Known limitations
+
+- Reasoning quality is measured on a small synthetic fixture. No hosted or local
+  model was evaluated; the heuristic baseline is not a semantic classifier.
+- Proposals are never applied automatically.
+- The dependency-graph benchmark stops at 1,000 nodes, and chain insertion is
+  superlinear because the cycle check walks descendants.
 
 ## 0.2.0 - 2026-12-15
 

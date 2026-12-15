@@ -30,6 +30,7 @@ src/engram/
   embeddings.py -> provider protocol, hashing provider, vector math, RRF
   db.py         -> connection pragmas, transactions, migrations
   retrieval.py  -> query tokenization, FTS5 expressions, scoring
+  reasoning.py  -> contradiction candidates, provider protocol, decision validation
   errors.py     -> public exception hierarchy
   migrations/   -> numbered SQL migrations
 ```
@@ -49,14 +50,18 @@ memories ──< evidence
     │
     ├──< memory_links (from_id) >── memories (to_id)
     │
+    ├──< reasoning_proposals
+    │
     └──  audit_events (no foreign key, survives deletion)
 ```
 
 `memories` is the current row. `memory_versions` is the snapshot history.
 `evidence` is append-only provenance. `memory_embeddings` holds one vector per
-memory and model. `memory_links` holds `depends_on` and `contradicts` edges.
-`audit_events` records operations and deliberately has no foreign key to
-`memories`, so the event survives a hard delete.
+memory and model. `memory_links` holds `depends_on`, `contradicts`, `supersedes`
+and `supports` edges. `reasoning_proposals` records a decision about a pair,
+including the versions it was based on. `audit_events` records operations and
+deliberately has no foreign key to `memories`, so the event survives a hard
+delete.
 
 All tenant-owned tables use `(tenant_id, id)` as the key. Evidence, versions and
 links use composite foreign keys that include `tenant_id`. A cross-tenant link
@@ -76,10 +81,18 @@ readable by id until a retention job removes them.
 
 ### Time
 
-`created_at` is when Engram ingested the memory. `occurred_at` is when the thing
-happened. Temporal recall filters on `occurred_at`, because "what happened last
-week" is not the same question as "what did we ingest last week". Evidence keeps
-its own `observed_at`.
+There are three clocks, and confusing them corrupts history. `created_at` is
+when Engram recorded the row (transaction time). `occurred_at` is when the thing
+happened. `valid_from` and `valid_to` are the interval in which the claim is
+asserted to be true in the world (valid time). Evidence keeps its own
+`observed_at`, which can arrive out of order and can be later than the event.
+
+`valid_from` defaults to `occurred_at`; a null `valid_to` means the end is
+unknown, not that the claim is eternally true. `recall(as_of=...)` filters on the
+validity interval at that instant. With `include_inactive=True` it also returns
+memories retired after that instant, using `invalidated_at`. That is an
+approximation of "active then": it does not reconstruct old content, and the
+response says so through diagnostics rather than pretending otherwise.
 
 Timestamps are stored as fixed-width UTC strings with microseconds. That format
 sorts lexicographically in SQLite and avoids timezone ambiguity.
@@ -91,6 +104,8 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
 3. Every content change creates a version snapshot.
 4. A memory can only link to another memory in the same tenant.
 5. Dependency paths are acyclic. Insertion checks reachability before writing.
+   `contradicts`, `supersedes` and `supports` edges are not dependency paths and
+   are not forced into a DAG.
 6. Cascading invalidation uses a recursive CTE with `UNION`, so even a corrupted
    graph cannot make the query loop forever.
 7. Inactive memories do not appear in default recall.
@@ -99,6 +114,12 @@ sorts lexicographically in SQLite and avoids timezone ambiguity.
 9. A write either commits completely or leaves no trace in the memory tables.
 10. A stored vector carries the model, dimensions and content hash it was built
     from. Recall ignores a vector whose hash does not match the current content.
+11. Invalidating or deleting a memory keeps a dependent only when another active
+    parent or support edge survives. Every retained dependent is audited.
+12. A proposal stores the versions it was generated from. Applying it after either
+    version moved is refused and the proposal is marked stale.
+13. Reasoning inference happens outside the write transaction. A provider can be
+    slow or hostile; it must not hold the SQLite write lock.
 
 ## Transactions and concurrency
 
@@ -141,10 +162,13 @@ you want when an old fact and a new fact are equally relevant. The constants are
 deliberately visible rather than hidden in a reranker. `matched_terms` reports
 what actually matched, including prefix matches.
 
-Tenant, kind, tag, status, expiry and `occurred_at` filters are applied in SQL
-before ranking. Evidence for the returned memories is fetched in one query and
-attached to each result. A memory is useful; a memory plus the quote that
-supports it is auditable.
+Tenant, kind, tag, status, expiry, `occurred_at` and validity filters are applied
+in SQL before ranking. `as_of` uses the validity interval; `exclude_conflicted`
+removes memories with an active contradiction counterpart. Diagnostics report
+`validity_filtered`, `conflict_filtered`, `as_of` and `history_included`, so an
+empty result can be distinguished from an over-eager filter. Evidence for the
+returned memories is fetched in one query and attached to each result. A memory
+is useful; a memory plus the quote that supports it is auditable.
 
 ### Hybrid retrieval
 
@@ -277,10 +301,13 @@ changes. Metadata-only changes do not need new evidence. A no-op patch returns
 the current memory and does not create a version.
 
 `invalidate()` retires a memory and, by default, every active memory that
-transitively depends on it. The dependents are not deleted. They are marked
-`invalidated` with a reason and a new version, so an operator can see what was
-lost and why. `cascade=False` exists for callers that will repair dependents
-themselves; it is an explicit footgun, not the default.
+transitively depends on it. Before retiring a dependent, the engine checks
+whether another active parent or an incoming `supports` edge survives outside
+the dying set. If one does, the dependent stays active and the retention is
+audited with the supporting ids. `cascade=False` exists for callers that will
+repair dependents themselves; it is an explicit footgun, not the default.
+`reassess_dependents()` runs the same survivor calculation later, which repairs
+a skipped cascade without rewriting retained memories.
 
 `forget()` invalidates active dependents and then hard-deletes the target. The
 alternative, leaving dependents pointing at a deleted row, is worse. Links are
@@ -288,9 +315,44 @@ removed by cascade foreign keys after the dependents have been retired.
 
 Contradictions are explicit. `link(..., relation="contradicts")` records a pair.
 `resolve_contradiction(..., winner_id=...)` marks the loser `superseded`, retires
-its dependents, and leaves the pair in history. Engram does not ask an LLM
-whether two sentences contradict each other. That can be added later as a
-proposal layer. The resolution stays an explicit decision.
+its dependents, and leaves the pair in history. `supersede()` is the direct form
+and refuses a winner whose validity starts earlier than the loser it replaces.
+
+## Reasoning proposals
+
+The reasoning layer has a narrow boundary. `generate_candidates()` pairs active
+semantic memories that share at least two content terms and differ in a small,
+inspectable way: a negation, a number or a short value span. It is precision
+first. Paraphrases are missed on purpose, because a false candidate costs a
+provider call and a false contradiction can retire a true memory.
+
+A `ReasoningProvider` receives a typed `ReasoningRequest` containing two memory
+snapshots and a bounded evidence summary. It returns a `ReasoningDecision` or a
+mapping that is parsed by the same strict model. The decision may name only the
+two supplied ids. Unknown ids, extra fields, a missing rationale or a
+supersession without a winner are rejected before anything is stored. The
+provider never receives a SQL handle and never writes.
+
+Generation reads and calls the provider outside any write transaction. A second,
+short transaction re-reads both rows, skips the pair if either moved, and inserts
+a pending `reasoning_proposals` row with an idempotency key derived from provider,
+model, pair, verdict and base versions. Re-running generation for the same
+snapshot is a no-op. If a provider fails, the pair is reported as an error with
+the exception type only; provider output and prompts are not copied into storage
+or audit details.
+
+`apply_proposal()` is one transaction. An applied proposal returns unchanged. A
+rejected or stale one cannot be applied. If either base version differs from the
+current row, the proposal becomes `stale` and a `ConflictError` is raised.
+Otherwise the decision becomes either a `contradicts` link, a supersession, or
+nothing for `consistent` and `insufficient_evidence`. Supersession reuses the
+same guards as the direct API: both sides active, winner not earlier, and the
+winner's trust and evidence count not weaker than the loser's. `reject_proposal()`
+requires a pending proposal and stores the reason.
+
+`explain()` returns the current row, evidence, every version, directional links,
+related proposals and recent audit events. It is a read model over existing rows,
+not a second source of truth.
 
 ## Security boundaries
 
@@ -321,12 +383,16 @@ there is a concrete deployment that needs it.
 concurrency inside one process. The workload is memory bookkeeping, not high
 frequency market data.
 
-**Explicit contradictions.** Fewer magic tricks, more honest data. Automatic
-detection is a future proposal, never a silent mutation.
+**Explicit contradictions, reviewable reasoning.** Fewer magic tricks, more
+honest data. Candidate generation is deterministic; a provider only proposes, and
+applying a decision is a separate, guarded transaction. Automatic application is
+not a default and would need a stronger evidence policy than "the model said so".
 
-**No automatic extraction in the core.** A memory engine that silently turns
-every passing sentence into a fact is a liability. Extraction belongs in a layer
-with a source, a confidence, and a way to turn it off.
+**Extraction is opt in, not automatic.** A memory engine that silently turns
+every passing sentence into a fact is a liability. Extraction belongs behind a
+provider with a source, a confidence and a way to turn it off. The bundled
+sentence extractor is a deterministic baseline, not a claim that extraction is
+solved.
 
 **Optional embeddings, exact scan.** Lexical retrieval is fast, local,
 explainable and needs no model. Hybrid retrieval adds a caller-supplied provider
@@ -347,10 +413,10 @@ a semantic retrieval result would be a lie with extra steps.
 The next layers should plug in without rewriting the invariants:
 
 - a vector index behind the same candidate interface, only if measurements demand it
-- an extraction pipeline that emits `Source` plus candidate memories
 - consolidation jobs that create new memories linked to their inputs
 - retention policies that operate on versions and evidence, not raw rows
 - an HTTP/MCP surface that carries tenant and actor through every call
+- a richer reasoning provider, behind the same proposal and stale-version checks
 
 If a future feature needs to weaken tenant isolation, provenance or transactional
 consistency, it is the wrong feature.

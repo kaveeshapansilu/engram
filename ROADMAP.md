@@ -66,7 +66,7 @@ Acceptance: all of the above has a test, the evaluation is reproducible offline,
 and the benchmark reports the tail latency rather than hiding it.
 
 Not done, and not claimed: approximate indexes, calibrated relevance thresholds,
-supersession of outdated facts, and evaluation on LoCoMo or LongMemEval.
+and evaluation on LoCoMo or LongMemEval.
 
 ## M2: Extraction and ingestion (done)
 
@@ -96,7 +96,7 @@ recall filtering. Extraction quality is covered by deterministic tests and an
 offline sentence baseline, not by a model evaluation.
 
 
-## M3: Memory reasoning and truth maintenance
+## M3: Memory reasoning and truth maintenance (done)
 
 - Explicit validity windows separate from recording time. Occurrence and
   observation timestamps survive out-of-order and late evidence, and nothing is
@@ -117,9 +117,31 @@ offline sentence baseline, not by a model evaluation.
   APIs for a memory's evidence, history, links and proposals.
 - A synthetic reasoning evaluation and a dependency-graph benchmark.
 
+Landed: schema version 6 with `valid_from`, `valid_to`, `superseded_by`,
+`supersedes` and `supports` links, `reasoning_proposals`;
+`recall(as_of=..., include_inactive=..., exclude_conflicted=...)`;
+`supersede()`; `generate_candidates()`; `ReasoningProvider`,
+`CallableReasoningProvider` and `HeuristicReasoningProvider`; proposal
+generation, inspection, application and rejection; stale-version checks;
+`reassess_dependents()` with alternative support; `explain()`;
+`benchmarks/reasoning_eval.py` and `benchmarks/graph_bench.py`.
+
 Acceptance: stale proposals cannot be applied, a proposal never resolves a pair
 it did not describe, history survives every supersession, and all of the above
 has tests for the failure paths.
+
+Measured on the synthetic reasoning set: candidate generation found 4/4 labelled
+conflict pairs with one false positive (6/7 precision, 100% recall). The
+heuristic provider found 3/4 conflicts with one false positive (75% precision and
+recall). The oracle pipeline applied 7 proposals, created 3 contradictions and 1
+supersession, and left nothing pending. These numbers describe the fixture and
+the baseline, not a model.
+
+The dependency-graph benchmark is honest about the cost: cascading invalidation
+of a 1,000-node chain took 474 ms median, and a 1,000-node star took 619 ms
+median. Building the chain was much slower than building the star because each
+`depends_on` insert walks the descendants of its target. That is a known
+limitation of the current cycle check, not a solved problem.
 
 Not planned in M3: automatic application, a model requirement, a public
 contradiction benchmark, or full truth maintenance with nogoods.

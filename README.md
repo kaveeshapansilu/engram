@@ -36,14 +36,21 @@ Working now:
 - Idempotent ingestion with caller-provided keys
 - Version history and append-only audit events
 - Dependency links with cycle prevention and cascading invalidation
+- Alternative support so a dependent survives when one justification dies
+- Explicit validity windows, historical `as_of` recall and supersession
+- Evidence-backed extraction and ingestion with source trust levels
+- Deterministic contradiction candidates, separate from classification
+- A typed reasoning provider and reviewable proposals with stale-version checks
+- Explanation and inspection APIs for evidence, history, links and proposals
 - Explicit contradiction records and resolution
 - TTL-expiring working memory
 - A small Python API
 
-Not here yet: automatic extraction, consolidation, background maintenance,
-token budgeting, a server, MCP, a dashboard, Postgres or pgvector. The interfaces
-are not pretending otherwise. Engram ships no hosted embedding provider and
-downloads no model weights.
+Not here yet: consolidation, background maintenance, token budgeting, a server,
+MCP, a dashboard, Postgres or pgvector. The interfaces are not pretending
+otherwise. Engram ships no hosted embedding provider, no model client and
+downloads no model weights. Reasoning decisions are proposed, never applied
+silently.
 
 ## Requirements
 
@@ -327,6 +334,84 @@ says that. It is not executed, and it cannot forge evidence: a candidate whose
 quote is not in the source is rejected before it reaches the store.
 
 
+## Validity, supersession and reasoning
+
+Time is two things, and Engram keeps them apart. `occurred_at` is when a fact
+happened, `created_at` is when the store recorded it, and evidence has its own
+`observed_at`. A memory also has a validity interval:
+
+```python
+from datetime import UTC, datetime
+
+engram.remember(
+    "user:alice",
+    "The office is in Shoreditch",
+    source=Source(kind="document", id="handbook-2024", quote="Office: Shoreditch"),
+    occurred_at=datetime(2024, 1, 1, tzinfo=UTC),
+    valid_from=datetime(2024, 1, 1, tzinfo=UTC),
+    valid_to=datetime(2026, 1, 1, tzinfo=UTC),
+)
+```
+
+`valid_from` defaults to `occurred_at`. A missing `valid_to` means "no known
+end", not "true forever in a way Engram knows about". Nothing invents a timestamp
+the caller did not supply. `recall(..., as_of=...)` asks what was valid at that
+instant, and `include_inactive=True` includes memories retired later. That is
+valid-time filtering, not a full reconstruction of what the store believed at an
+older transaction time.
+
+An explicit supersession keeps the loser and its history:
+
+```python
+resolution = engram.supersede(
+    "user:alice",
+    new_memory.id,
+    old_memory.id,
+    reason="the office moved",
+)
+assert resolution.loser.status == "superseded"
+assert resolution.loser.superseded_by == new_memory.id
+```
+
+The older claim cannot supersede a newer one just because a model likes it. The
+winner must not start earlier, and `resolve_contradiction()` remains available
+for a manual decision.
+
+Reasoning is split into two steps. Candidate generation is deterministic and
+inspectable. Classification is an optional provider that returns a typed
+decision. Engram validates that decision against the pair it was shown, then
+stores a proposal. It does not write a resolution during generation:
+
+```python
+from engram import CallableReasoningProvider, ReasoningDecision
+
+provider = CallableReasoningProvider(
+    name="my-llm",
+    model="my-model-v1",
+    propose=lambda request: ReasoningDecision.model_validate(my_client.classify(request)),
+)
+
+report = engram.generate_reasoning_proposals("user:alice", provider=provider)
+for proposal in report.proposals:
+    print(proposal.verdict, proposal.confidence, proposal.rationale)
+
+application = engram.apply_proposal("user:alice", report.proposals[0].id)
+```
+
+A provider cannot invent ids, write SQL or add fields. Proposals are stored with
+the memory versions they were based on. If either memory changed, applying the
+proposal marks it stale and raises `ConflictError` instead of writing against new
+content. Applying an applied proposal is a no-op; rejecting one is a separate,
+audited operation. Supersession proposals must pass the same validity and support
+checks as `supersede()`. Ambiguous pairs stay pending.
+
+`explain()` is the inspection path. It returns the evidence, versions, incoming
+and outgoing links, unresolved contradictions, related proposals and recent audit
+events for one memory. It reads existing rows and performs no inference.
+
+`HeuristicReasoningProvider` is an offline baseline: it flags a negation or a
+different number on a shared subject and otherwise says there is not enough
+evidence. It is deterministic, not a model, and it does not propose supersession.
 
 ## Core ideas
 
@@ -353,14 +438,18 @@ vectors. Deleting a memory cascades to its vectors.
 
 **Dependencies are explicit.** Link a memory to the fact it was derived from
 with `depends_on`. Engram rejects cycles. Deleting or invalidating a memory
-invalidates its active dependents in the same transaction. Old facts die. Their
-dependent memories should probably get the memo.
+invalidates its active dependents in the same transaction, unless another active
+parent or a `supports` edge still justifies them. Retained dependents are
+audited. `reassess_dependents()` repairs a graph after a cascade was skipped.
+Old facts die. Their dependents get a hearing first.
 
-**Contradictions are data.** Engram does not guess whether two sentences
-contradict each other. You record the contradiction, then resolve it with an
-explicit winner. The loser becomes `superseded`, its dependents are invalidated,
-and the history stays inspectable. Automatic detection can come later, with
-benchmarks and a way to turn it off.
+**Contradictions are data.** Candidate generation pairs memories that share a
+subject and disagree in a small, inspectable way. It is a precision-first filter,
+not a truth oracle, and it runs without a model. A reasoning provider classifies
+a candidate and returns a typed decision; Engram validates the ids and stores a
+reviewable proposal. Applying a proposal is a separate call with stale-version,
+validity and support checks. `resolve_contradiction()` remains an explicit manual
+decision. Nothing silently rewrites a fact because a model was confident.
 
 **Deletion means deletion.** `forget()` hard-deletes the memory, its evidence, its
 versions and its vectors, and SQLite runs with `secure_delete` enabled so freed
@@ -378,13 +467,20 @@ database.
 | `recall(tenant, query, ...)` | Lexical or hybrid search with filters and ranking |
 | `recall_with_diagnostics(...)` | Same ranking plus strategy, identity and degradation details |
 | `revise(tenant, id, patch, ...)` | Create a new version, optionally cascading |
-| `invalidate(tenant, id, ...)` | Retire a memory and its dependents |
+| `invalidate(tenant, id, ...)` | Retire a memory and its unsupported dependents |
 | `forget(tenant, id, ...)` | Hard-delete a memory |
-| `link(tenant, from, to, relation=...)` | Add a dependency or contradiction |
+| `link(tenant, from, to, relation=...)` | Add a dependency, contradiction, supersession or support link |
 | `unlink(...)` | Remove a link |
+| `supersede(tenant, winner, loser, ...)` | Retire a claim in favour of a newer one |
 | `resolve_contradiction(...)` | Pick a winner and supersede the loser |
 | `contradictions(tenant)` | List unresolved contradiction pairs |
+| `reassess_dependents(tenant, id, ...)` | Retire unsupported dependents, keep the rest |
+| `generate_reasoning_proposals(tenant, ...)` | Generate reviewable decisions for candidate pairs |
+| `proposals(tenant, ...)` | Inspect proposals by status |
+| `apply_proposal(tenant, id, ...)` | Apply a pending proposal transactionally |
+| `reject_proposal(tenant, id, ...)` | Reject a pending proposal with a reason |
 | `evidence(tenant, id)` | Read provenance for a memory |
+| `explain(tenant, id)` | Read evidence, history, links, proposals and audit together |
 | `history(tenant, id)` | Read version snapshots |
 | `audit(tenant, ...)` | Read append-only audit events |
 | `embed_pending(tenant, ...)` | Backfill vectors for memories missing one |
@@ -407,6 +503,8 @@ uv run mypy
 uv run pytest
 uv run python benchmarks/bench.py --count 1000 --queries 100
 uv run python benchmarks/retrieval_eval.py --providers lexical,hashing
+uv run python benchmarks/reasoning_eval.py
+uv run python benchmarks/graph_bench.py --sizes 100,500,1000
 ```
 
 The design decisions and their tradeoffs live in

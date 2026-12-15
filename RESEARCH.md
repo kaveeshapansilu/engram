@@ -267,10 +267,10 @@ different kinds of evidence. Multiplying the two into a fake posterior is worse
 than keeping them separate and showing both. Conflict resolution should use
 evidence count, trust class and validity, and refuse when the case is not clear.
 
-### What Engram will do in M3
+### What Engram does in M3
 
-- Nullable `valid_from` and `valid_to`, separate from `created_at`, with an
-  `as_of` recall filter. No invented timestamps.
+- Nullable `valid_to` and a `valid_from` that defaults to `occurred_at`, separate
+  from `created_at`, with an `as_of` recall filter. No invented timestamps.
 - `supersedes` and `supports` link semantics beside `depends_on` and
   `contradicts`, with cycle checks only where propagation applies.
 - Deterministic contradiction candidate generation in its own module.
@@ -288,13 +288,16 @@ evidence count, trust class and validity, and refuse when the case is not clear.
 
 - Whether lexical candidate generation finds the contradictions people care
   about. It will miss paraphrase and it will propose pairs that share a subject
-  but not a claim.
+  but not a claim. On the synthetic fixture it found 4/4 labelled conflicts and
+  produced one false positive; that is a fixture result, not a general one.
 - Whether a real model classifier is calibrated enough to apply automatically.
-  Engram defaults to review, and the evaluation will be synthetic.
+  Engram defaults to review, and the evaluation is synthetic. No real model was
+  run.
 - Whether validity intervals supplied by callers are honest. A wrong interval
   produces a confident answer at the wrong time.
-- Behaviour on large dependency graphs. The recursive CTEs and the new
-  alternative-support pass need measurement, not assertion.
+- Behaviour on large dependency graphs. The graph benchmark stops at 1,000 nodes
+  and already shows superlinear chain insertion. That is measurement, not proof
+  of behaviour at production scale.
 - Conflict resolution quality against a public benchmark. None of the projects
   reviewed here publish one that is reproducible offline.
 
@@ -311,8 +314,9 @@ These are hypotheses, not proven advantages.
    also tracks which memories were derived from which, rejects cycles, and retires
    dependents when the upstream memory dies.
 4. **Contradictions are explicit decisions.** Recording a contradiction and
-   choosing a winner are separate operations with audit history. Automatic
-   detection can propose candidates later, but it will not silently rewrite facts.
+   choosing a winner are separate operations with audit history. Candidate
+   generation and a typed provider can propose a decision, but applying it is a
+   separate transaction and it never silently rewrites facts.
 5. **Tenant isolation is enforced by the schema.** Composite foreign keys make
    cross-tenant links an integrity error, not a code review checklist item.
 6. **Deletion is a first-class operation.** Hard delete, dependent invalidation,
@@ -329,14 +333,16 @@ These are hypotheses, not proven advantages.
   It is a regression net, not evidence of general quality. LoCoMo and LongMemEval
   are still unrun.
 - Whether explicit contradiction handling is usable without an extraction layer.
-  It is correct but manual.
+  It is correct but manual. A deterministic provider and reviewable proposals now
+  exist, but their quality was measured only on a small synthetic fixture.
 - Extraction quality. The pipeline validates structure and evidence, and the
   bundled sentence extractor is deterministic, but no real LLM was run against a
   labeled extraction set. Precision, recall and cost of extraction remain
   unmeasured. The security tests cover fabricated quotes and reserved metadata,
   not a model that has been adversarially prompted.
 - How the dependency graph behaves at tens of thousands of edges. The recursive
-  CTEs are cycle-safe, but they have not been load-tested at that scale.
+  CTEs are cycle-safe and the benchmark reaches 1,000 nodes, but chain insertion
+  is already superlinear and production scale is unmeasured.
 - Cross-process write behavior under sustained contention. There are tests for
   two instances and a busy timeout, not a soak test.
 - Paraphrase retrieval with a real embedding model. The bundled hashing provider
