@@ -155,6 +155,149 @@ Gaps for the problem Engram is targeting:
 Relevant design choice for Engram: keep the core storage independent of any agent
 framework. Integrations can come later.
 
+## Truth maintenance, belief revision and temporal validity
+
+This section is background for M3. It is a reading note, not an evaluation. I
+read the summaries and papers listed at the end; I did not re-run anyone's
+experiments or measure their systems.
+
+### Belief revision
+
+The AGM account (Alchourrón, Gärdenfors and Makinson, 1985) describes three
+operations on a belief set: expansion adds a sentence, revision adds a sentence
+while restoring consistency, and contraction removes a sentence without adding
+its negation. The interesting part is not the notation. It is the requirement
+that the result be independent of the order in which consistent inputs arrive,
+and that the choice of what to give up be explicit.
+
+AGM assumes a deductively closed belief set and an entrenchment ordering over
+every sentence. Engram stores a finite set of memories with quotes, not a
+logical closure, so it cannot implement AGM literally. The useful checklist is
+smaller:
+
+- A revision has to retire or replace the old claim, not quietly keep both.
+- A contraction has to consider whether the removed claim was the only support
+  for something else.
+- The order of inputs must not decide the answer when the inputs are
+  inconsistent and their occurrence times are known.
+- When the system cannot tell which claim is better, it should say so instead of
+  inventing a winner.
+
+The last point is the one most memory systems skip. A conflict detector that
+always returns a winner turns an open question into a silent data loss.
+
+### Truth maintenance systems
+
+Doyle's truth maintenance system (1979) stores nodes with justifications. A node
+is in when at least one of its justifications is valid, and out when none are.
+Dependency-directed backtracking records why a contradiction happened and
+revises the smallest set of assumptions that caused it. The assumption-based
+truth maintenance system (de Kleer, 1986) generalises this to environments and
+labels, which is powerful and much heavier than a local SQLite store needs.
+
+Engram's `depends_on` link is a monotone justification, not a full TMS. It says
+"this memory was derived from that one" and cascades invalidation. It has no
+disjunctive justifications and no nogood database. That is why a chain
+invalidation currently kills every dependent even when a second parent still
+supports it. M3 adds the smallest useful piece: a dependent survives if another
+active dependency or an independent support edge survives. It still does not
+implement assumption-based reasoning, and it should not claim to.
+
+### Valid time and transaction time
+
+Bitemporal databases separate valid time, when a fact is true in the world, from
+transaction time, when the database recorded it. SQL:2011 standardised
+application-time and system-time periods around the same split. The distinction
+matters as soon as ingestion is not ordered:
+
+- A user says "I moved to Berlin in March" in December. The occurrence time is
+  March. The recording time is December.
+- A retracted document arrives after a newer document. Arrival order is not
+  truth order.
+- Evidence can be observed late. The observation timestamp belongs to the
+  evidence, not to the ingestion run.
+
+The failure mode is to use `now()` for both and then sort by arrival. That makes
+the newest write win, which is a storage policy pretending to be a truth policy.
+Engram keeps `created_at` as transaction time, `occurred_at` and evidence
+`observed_at` as occurrence time, and adds nullable validity bounds. Null means
+unknown. It does not mean "now" and it does not mean "forever". A query that
+asks for a historical instant filters on the validity interval, not on the order
+in which rows were inserted.
+
+Graphiti and Zep make a similar split with validity windows on relationship
+facts and episodes as the raw source. That is the right shape. Engram does not
+need a graph database to copy it, but it does need to stop treating status as
+the only temporal information it has.
+
+### Contradiction detection
+
+There is no reliable, cheap, model-free contradiction detector for arbitrary
+text. Natural language inference models can label a pair as contradiction, but
+the labels are not calibrated across domains, and a false positive here is more
+expensive than a miss: it can retire a true memory. The open-world assumption
+makes it worse, because "I have no memory of X" is not evidence against X.
+
+The practical pattern is two stages:
+
+1. Candidate generation with cheap, inspectable signals: shared subject terms,
+   high lexical overlap, a small differing span, negation cues, or incompatible
+   numeric and date values.
+2. Classification by a typed model or a human, with the candidate, the
+   evidence, and the reason recorded.
+
+Keeping the stages separate is not architectural purity. Candidate generation is
+deterministic and can be tested; classification is probabilistic and has to be
+auditable. Mixing them means a bad classifier silently changes what counts as a
+candidate, and nobody can reproduce why.
+
+### Supersession, confidence and trust
+
+Supersession is a claim about the world: the newer fact replaced the older one.
+It is not the same as deletion, and it is not the same as "the row was updated".
+History stays queryable, the replacement is explicit, and the actor and reason
+are recorded. The conservative rule is that a memory can only supersede another
+when the new claim is at least as well supported by evidence and its validity
+does not begin before the claim it replaces. Otherwise the system is guessing.
+
+Extraction confidence is not a probability. A model's 0.9 means "this candidate
+looks good to me", not "90 percent of these are true". Source trust is a
+categorical policy: a user statement, tool output, document and web page are
+different kinds of evidence. Multiplying the two into a fake posterior is worse
+than keeping them separate and showing both. Conflict resolution should use
+evidence count, trust class and validity, and refuse when the case is not clear.
+
+### What Engram will do in M3
+
+- Nullable `valid_from` and `valid_to`, separate from `created_at`, with an
+  `as_of` recall filter. No invented timestamps.
+- `supersedes` and `supports` link semantics beside `depends_on` and
+  `contradicts`, with cycle checks only where propagation applies.
+- Deterministic contradiction candidate generation in its own module.
+- A strictly typed reasoning provider that returns a decision, not SQL. Every
+  proposal is validated against the snapshot it was generated from.
+- Reviewable proposals with inspect, apply, reject, idempotency and stale
+  version protection. Applying a proposal is transactional.
+- Dependency reassessment that keeps a dependent when alternative support
+  exists and records why.
+- Explanation and inspection APIs, and reasoning counts in recall diagnostics.
+- A synthetic evaluation and a graph benchmark. Neither is evidence of truth
+  quality on real data.
+
+### What remains unproven
+
+- Whether lexical candidate generation finds the contradictions people care
+  about. It will miss paraphrase and it will propose pairs that share a subject
+  but not a claim.
+- Whether a real model classifier is calibrated enough to apply automatically.
+  Engram defaults to review, and the evaluation will be synthetic.
+- Whether validity intervals supplied by callers are honest. A wrong interval
+  produces a confident answer at the wrong time.
+- Behaviour on large dependency graphs. The recursive CTEs and the new
+  alternative-support pass need measurement, not assertion.
+- Conflict resolution quality against a public benchmark. None of the projects
+  reviewed here publish one that is reproducible offline.
+
 ## Where Engram is trying to be different
 
 These are hypotheses, not proven advantages.
@@ -222,3 +365,22 @@ These are hypotheses, not proven advantages.
   [#2310](https://github.com/MemTensor/MemOS/issues/2310)
 - LangMem issues: [#154](https://github.com/langchain-ai/langmem/issues/154),
   [#133](https://github.com/langchain-ai/langmem/issues/133)
+- AGM belief revision: Alchourrón, Gärdenfors and Makinson, "On the logic of
+  theory change", *Journal of Symbolic Logic* 50(2), 1985.
+  <https://doi.org/10.2307/2274239>
+- Truth maintenance: Doyle, "A truth maintenance system", *Artificial
+  Intelligence* 12(3), 1979. <https://doi.org/10.1016/0004-3702(79)90008-0>
+- Assumption-based truth maintenance: de Kleer, "An assumption-based TMS",
+  *Artificial Intelligence* 28(2), 1986.
+  <https://doi.org/10.1016/0004-3702(86)90080-9>
+- Bitemporal data: Snodgrass and Ahn, "A taxonomy of time in databases", 1985;
+  SQL:2011 temporal features, ISO/IEC 9075-2:2011.
+- Belief revision overview: <https://en.wikipedia.org/wiki/Belief_revision>
+- Truth maintenance overview:
+  <https://en.wikipedia.org/wiki/Truth_maintenance_system>
+- Temporal database overview:
+  <https://en.wikipedia.org/wiki/Temporal_database>
+- Zep: Rasmussen et al., "Zep: A Temporal Knowledge Graph Architecture for Agent
+  Memory", 2025. <https://arxiv.org/abs/2501.13956>
+- Open-world assumption:
+  <https://en.wikipedia.org/wiki/Open-world_assumption>

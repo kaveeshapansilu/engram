@@ -96,7 +96,35 @@ recall filtering. Extraction quality is covered by deterministic tests and an
 offline sentence baseline, not by a model evaluation.
 
 
-## M3: Consolidation and forgetting
+## M3: Memory reasoning and truth maintenance
+
+- Explicit validity windows separate from recording time. Occurrence and
+  observation timestamps survive out-of-order and late evidence, and nothing is
+  invented when the caller does not know.
+- Relationship semantics for dependency, contradiction, supersession and
+  support, with cycle checks only where propagation applies.
+- Contradiction candidate generation as a deterministic, inspectable step,
+  separate from classification.
+- A strictly typed reasoning provider that proposes decisions. It cannot write
+  SQL, choose unknown ids or bypass validation.
+- Reviewable proposals: inspect, apply, reject, idempotent generation, stale
+  version protection and one transaction per application.
+- Supersession that preserves history and conservative, evidence-backed
+  resolution. Ambiguous cases stay pending.
+- Dependency reassessment that keeps a dependent alive when alternative support
+  survives, and records why.
+- Reasoning-aware retrieval and diagnostics, plus explanation and inspection
+  APIs for a memory's evidence, history, links and proposals.
+- A synthetic reasoning evaluation and a dependency-graph benchmark.
+
+Acceptance: stale proposals cannot be applied, a proposal never resolves a pair
+it did not describe, history survives every supersession, and all of the above
+has tests for the failure paths.
+
+Not planned in M3: automatic application, a model requirement, a public
+contradiction benchmark, or full truth maintenance with nogoods.
+
+## M3.1: Consolidation and forgetting
 
 - Duplicate and near-duplicate detection with an explicit merge operation.
 - Observation-style memories derived from multiple evidence rows, linked to
