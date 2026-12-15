@@ -5,7 +5,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from engram import Engram, InvalidInputError, InvalidQueryError, MemoryKind, Source
+from engram import (
+    Engram,
+    HashingEmbeddingProvider,
+    InvalidInputError,
+    InvalidQueryError,
+    MemoryKind,
+    RelevancePolicy,
+    Source,
+)
 
 
 def test_lexical_ranking_puts_the_best_match_first(
@@ -235,3 +243,145 @@ def test_recall_sees_revised_and_deleted_content(
 
     engram.forget("tenant-a", memory.id)
     assert engram.recall("tenant-a", "coffee") == []
+
+
+def test_relevance_policy_defaults_do_nothing(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The kubernetes cluster upgrade happens on Friday",
+        source=source("cluster upgrade"),
+    )
+    baseline = engram.recall("tenant-a", "kubernetes deploy playbook")
+    assert [result.memory.id for result in baseline] == [memory.id]
+
+    response = engram.recall_with_diagnostics(
+        "tenant-a",
+        "kubernetes deploy playbook",
+        relevance=RelevancePolicy(),
+    )
+    assert [result.memory.id for result in response.results] == [memory.id]
+    assert response.diagnostics.relevance_filtered == 0
+    # An inactive policy is not reported as if it did something.
+    assert response.diagnostics.relevance_policy is None
+
+
+def test_min_term_coverage_drops_partial_matches(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The kubernetes cluster upgrade happens on Friday",
+        source=source("cluster upgrade"),
+    )
+    response = engram.recall_with_diagnostics(
+        "tenant-a",
+        "kubernetes deploy playbook",
+        relevance=RelevancePolicy(min_term_coverage=0.5),
+    )
+    assert response.results == ()
+    assert response.diagnostics.relevance_filtered == 1
+    assert response.diagnostics.relevance_policy == RelevancePolicy(min_term_coverage=0.5)
+
+    # One third of the query is present. A lower floor keeps the result.
+    relaxed = engram.recall(
+        "tenant-a",
+        "kubernetes deploy playbook",
+        relevance=RelevancePolicy(min_term_coverage=0.3),
+    )
+    assert len(relaxed) == 1
+
+
+def test_exact_term_coverage_is_not_prefix_coverage(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The service420 dashboard is green",
+        source=source("service420 green"),
+    )
+    # FTS prefix matching finds service420 for the query term service42, but the
+    # exact-token policy refuses to call that a mention.
+    assert len(engram.recall("tenant-a", "service42")) == 1
+    assert (
+        engram.recall(
+            "tenant-a",
+            "service42",
+            relevance=RelevancePolicy(min_term_coverage=1.0),
+        )
+        == []
+    )
+
+
+def test_require_lexical_support_drops_semantic_only_results(tmp_path) -> None:
+    with Engram(
+        tmp_path / "memory.db",
+        embedder=HashingEmbeddingProvider(dimensions=128),
+    ) as instance:
+        instance.remember(
+            "tenant-a",
+            "The kubernetes cluster upgrade happens on Friday",
+            source=Source(kind="conversation", id="src-1", quote="cluster upgrade"),
+        )
+        # The typo has no lexical match, so only the vector path returns it.
+        assert len(instance.recall("tenant-a", "kubernetse")) == 1
+        response = instance.recall_with_diagnostics(
+            "tenant-a",
+            "kubernetse",
+            relevance=RelevancePolicy(require_lexical_support=True),
+        )
+        assert response.results == ()
+        assert response.diagnostics.relevance_filtered == 1
+
+
+def test_semantic_relevance_floor_requires_a_semantic_score(tmp_path) -> None:
+    with Engram(
+        tmp_path / "memory.db",
+        embedder=HashingEmbeddingProvider(dimensions=128),
+    ) as instance:
+        instance.remember(
+            "tenant-a",
+            "The kubernetes cluster upgrade happens on Friday",
+            source=Source(kind="conversation", id="src-1", quote="cluster upgrade"),
+        )
+        response = instance.recall_with_diagnostics(
+            "tenant-a",
+            "kubernetse",
+            relevance=RelevancePolicy(min_semantic_similarity=0.99),
+        )
+        assert response.results == ()
+        assert response.diagnostics.relevance_filtered == 1
+
+        kept = instance.recall_with_diagnostics(
+            "tenant-a",
+            "kubernetse",
+            relevance=RelevancePolicy(min_relative_similarity=0.99),
+        )
+        assert len(kept.results) == 1
+        assert kept.diagnostics.relevance_filtered == 0
+
+
+def test_a_semantic_floor_does_not_pass_lexical_only_results(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "The kubernetes cluster upgrade happens on Friday",
+        source=source("cluster upgrade"),
+    )
+    response = engram.recall_with_diagnostics(
+        "tenant-a",
+        "kubernetes",
+        relevance=RelevancePolicy(min_semantic_similarity=0.0),
+    )
+    # There is no embedder, so nothing can satisfy a vector confidence policy.
+    assert response.results == ()
+    assert response.diagnostics.relevance_filtered == 1
+
+
+def test_relevance_rejects_the_wrong_type(
+    engram: Engram,
+) -> None:
+    with pytest.raises(InvalidInputError, match="RelevancePolicy"):
+        engram.recall("tenant-a", "anything", relevance={"min_term_coverage": 0.5})  # type: ignore[arg-type]

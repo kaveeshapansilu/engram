@@ -464,6 +464,37 @@ class RecallResult(BaseModel):
     semantic_score: float | None = None
 
 
+class RelevancePolicy(BaseModel):
+    """An opt-in filter for queries that may have no answer.
+
+    The defaults do nothing. Cosine similarity is not calibrated across models,
+    so there is no universal threshold that is safe to apply by default. Each
+    field is a policy choice the caller can justify with their own evaluation.
+
+    ``min_relative_similarity`` is relative to the best semantic score in the
+    same query, which is more portable than an absolute cosine floor.
+    ``min_term_coverage`` uses exact tokens from the query, not prefix matches,
+    and is suitable for "the result must at least mention the thing I asked
+    about" policies.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min_semantic_similarity: float = Field(default=-1.0, ge=-1.0, le=1.0)
+    min_relative_similarity: float = Field(default=0.0, ge=0.0, le=1.0)
+    require_lexical_support: bool = False
+    min_term_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.min_semantic_similarity > -1.0
+            or self.min_relative_similarity > 0.0
+            or self.require_lexical_support
+            or self.min_term_coverage > 0.0
+        )
+
+
 class RecallDiagnostics(BaseModel):
     """What recall actually did, without memory content or provider secrets."""
 
@@ -479,6 +510,8 @@ class RecallDiagnostics(BaseModel):
     semantic_candidates: int = 0
     stale_vectors: int | None = None
     invalid_vectors: int = 0
+    relevance_filtered: int = 0
+    relevance_policy: RelevancePolicy | None = None
     degraded: bool = False
     degradation_reason: str | None = None
 

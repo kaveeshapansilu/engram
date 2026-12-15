@@ -47,6 +47,7 @@ from engram.models import (
     RecallDiagnostics,
     RecallResponse,
     RecallResult,
+    RelevancePolicy,
     Resolution,
     Source,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "RecallDiagnostics",
     "RecallResponse",
     "RecallResult",
+    "RelevancePolicy",
     "Resolution",
     "RetrievalStrategy",
     "SentenceExtractionProvider",

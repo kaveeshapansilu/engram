@@ -67,6 +67,7 @@ from engram.models import (
     RecallDiagnostics,
     RecallResponse,
     RecallResult,
+    RelevancePolicy,
     Resolution,
     Source,
     TrustLevel,
@@ -1229,6 +1230,7 @@ class Engram:
         mode: QueryMode = "any",
         retrieval: RetrievalStrategy = "hybrid",
         min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        relevance: RelevancePolicy | None = None,
         include_inactive: bool = False,
         include_expired: bool = False,
         since: datetime | None = None,
@@ -1240,6 +1242,9 @@ class Engram:
         Hybrid retrieval needs an embedder. Without one, with
         ``retrieval="lexical"``, or when the provider fails at query time, this
         falls back to the lexical path instead of refusing to answer.
+
+        ``relevance`` is an opt-in policy for queries that may have no answer. It
+        filters the ranked candidates and reports the count in diagnostics.
         """
         response = self.recall_with_diagnostics(
             tenant_id,
@@ -1250,6 +1255,7 @@ class Engram:
             mode=mode,
             retrieval=retrieval,
             min_similarity=min_similarity,
+            relevance=relevance,
             include_inactive=include_inactive,
             include_expired=include_expired,
             since=since,
@@ -1270,6 +1276,7 @@ class Engram:
         mode: QueryMode = "any",
         retrieval: RetrievalStrategy = "hybrid",
         min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        relevance: RelevancePolicy | None = None,
         include_inactive: bool = False,
         include_expired: bool = False,
         since: datetime | None = None,
@@ -1293,6 +1300,7 @@ class Engram:
         limit = self._limit(limit)
         kind_values = self._kind_filter(kinds)
         tag_values = self._tags(tags)
+        policy = self._relevance_policy(relevance)
         if not isinstance(include_inactive, bool):
             raise InvalidInputError("include_inactive must be a boolean")
         if not isinstance(include_expired, bool):
@@ -1387,11 +1395,13 @@ class Engram:
                         now=now,
                     )
                 if retrieval == "semantic":
-                    candidates = semantic[:limit]
+                    ranked = semantic
                 else:
-                    candidates = self._fuse(lexical, semantic, limit, terms)
+                    ranked = self._fuse(lexical, semantic, candidate_limit, terms)
             else:
-                candidates = lexical[:limit]
+                ranked = lexical[:fetch_limit]
+            filtered, relevance_filtered = self._apply_relevance(ranked, terms, policy)
+            candidates = filtered[:limit]
             evidence = self._evidence_map(
                 conn, tenant, [candidate.memory.id for candidate in candidates]
             )
@@ -1447,6 +1457,8 @@ class Engram:
             semantic_candidates=semantic_candidates,
             stale_vectors=stale_vectors,
             invalid_vectors=invalid_vectors,
+            relevance_filtered=relevance_filtered,
+            relevance_policy=policy if policy is not None and policy.active else None,
             degraded=degraded,
             degradation_reason=degradation_reason,
         )
@@ -1931,6 +1943,55 @@ class Engram:
             )
         fused.sort(key=lambda candidate: (-candidate.score, candidate.memory.id))
         return fused[:limit]
+
+    @staticmethod
+    def _apply_relevance(
+        candidates: Sequence[_ScoredMemory],
+        terms: tuple[str, ...],
+        policy: RelevancePolicy | None,
+    ) -> tuple[list[_ScoredMemory], int]:
+        """Drop candidates that fail an explicit relevance policy.
+
+        Semantic floors compare against the stored similarity for the same
+        query. A candidate without a semantic score cannot satisfy one, which is
+        deliberate: a caller asking for vector confidence should not silently
+        receive lexical-only results after a provider outage.
+        """
+        if policy is None or not policy.active or not candidates:
+            return list(candidates), 0
+        semantic_scores = [
+            candidate.semantic_score
+            for candidate in candidates
+            if candidate.semantic_score is not None
+        ]
+        best = max(semantic_scores) if semantic_scores else None
+
+        def passes(candidate: _ScoredMemory) -> bool:
+            semantic = candidate.semantic_score
+            if policy.min_semantic_similarity > -1.0 and (
+                semantic is None or semantic < policy.min_semantic_similarity
+            ):
+                return False
+            if policy.min_relative_similarity > 0.0:
+                if semantic is None or best is None or best <= 0.0:
+                    return False
+                if semantic / best < policy.min_relative_similarity:
+                    return False
+            if policy.require_lexical_support and not Engram._matched_terms(
+                candidate.memory, terms
+            ):
+                return False
+            if policy.min_term_coverage > 0.0:
+                coverage = exact_term_coverage(
+                    terms,
+                    f"{candidate.memory.content} {' '.join(candidate.memory.tags)}",
+                )
+                if coverage < policy.min_term_coverage:
+                    return False
+            return True
+
+        kept = [candidate for candidate in candidates if passes(candidate)]
+        return kept, len(candidates) - len(kept)
 
     @staticmethod
     def _matched_terms(memory: Memory, terms: Sequence[str]) -> tuple[str, ...]:
@@ -2948,6 +3009,14 @@ class Engram:
         ):
             raise InvalidInputError("min_similarity must be a number between -1 and 1")
         return float(value)
+
+    @staticmethod
+    def _relevance_policy(value: RelevancePolicy | None) -> RelevancePolicy | None:
+        if value is None:
+            return None
+        if not isinstance(value, RelevancePolicy):
+            raise InvalidInputError("relevance must be a RelevancePolicy or None")
+        return value
 
     @staticmethod
     def _aware(value: datetime, name: str) -> datetime:
