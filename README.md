@@ -1,35 +1,35 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/engram-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/engram-logo-light.png">
+    <img src="assets/engram-logo-light.png" alt="Engram logo" width="112">
+  </picture>
+</p>
+
 <h1 align="center">Engram</h1>
 
+<p align="center"><strong>Local-first memory infrastructure for AI agents.</strong></p>
+
+<p align="center"><code>pip install --pre engram-local</code></p>
+
 <p align="center">
-  <strong>Local-first memory infrastructure for AI agents.</strong>
+  <a href="https://pypi.org/project/engram-local/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/engram-local?include_prereleases&amp;style=flat-square&amp;label=pypi&amp;labelColor=1f1f1f&amp;color=3a3a3a"></a>
+  <a href="https://github.com/kaveeshapansilu/engram/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/kaveeshapansilu/engram/ci.yml?branch=main&amp;style=flat-square&amp;label=ci&amp;labelColor=1f1f1f&amp;color=3a3a3a"></a>
+  <a href="https://github.com/kaveeshapansilu/engram/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/kaveeshapansilu/engram?include_prereleases&amp;style=flat-square&amp;label=release&amp;labelColor=1f1f1f&amp;color=3a3a3a"></a>
+  <a href="https://pypi.org/project/engram-local/"><img alt="Python versions" src="https://img.shields.io/pypi/pyversions/engram-local?style=flat-square&amp;label=python&amp;labelColor=1f1f1f&amp;color=3a3a3a"></a>
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache--2.0-3a3a3a?style=flat-square&amp;labelColor=1f1f1f"></a>
+  <a href="https://pypi.org/project/engram-local/"><img alt="Monthly downloads" src="https://img.shields.io/pypi/dm/engram-local?style=flat-square&amp;label=downloads&amp;labelColor=1f1f1f&amp;color=3a3a3a"></a>
+  <a href="https://github.com/kaveeshapansilu/engram/pkgs/container/engram"><img alt="Container image" src="https://img.shields.io/badge/docker-ghcr-3a3a3a?style=flat-square&amp;labelColor=1f1f1f"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/kaveeshapansilu/engram/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/kaveeshapansilu/engram/ci.yml?branch=main&style=flat-square&label=ci" alt="CI">
-  </a>
-  <a href="https://pypi.org/project/engram-local/">
-    <img src="https://img.shields.io/pypi/v/engram-local?include_prereleases&style=flat-square&logo=pypi&logoColor=white" alt="PyPI">
-  </a>
-  <a href="https://github.com/kaveeshapansilu/engram/releases">
-    <img src="https://img.shields.io/github/v/release/kaveeshapansilu/engram?include_prereleases&style=flat-square" alt="Release">
-  </a>
-  <img src="https://img.shields.io/badge/python-3.12%20%7C%203.13-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-Apache%202.0-64748b?style=flat-square" alt="License">
-  </a>
-  <img src="https://img.shields.io/badge/architecture-local--first-64748b?style=flat-square" alt="Local-first">
+  <a href="API.md">docs</a> &middot;
+  <a href="ARCHITECTURE.md">architecture</a> &middot;
+  <a href="https://pypi.org/project/engram-local/">pypi</a> &middot;
+  <a href="https://github.com/kaveeshapansilu/engram/releases">releases</a> &middot;
+  <a href="benchmarks/">benchmarks</a> &middot;
+  <a href="SECURITY.md">security</a>
 </p>
-
-<p align="center">
-  <a href="API.md">Documentation</a> ·
-  <a href="ARCHITECTURE.md">Architecture</a> ·
-  <a href="https://pypi.org/project/engram-local/">PyPI</a> ·
-  <a href="https://github.com/kaveeshapansilu/engram/releases">Releases</a> ·
-  <a href="SECURITY.md">Security</a>
-</p>
-
----
 
 Your agent shouldn't have the memory of a goldfish. But bolting on a vector
 database is not enough either. Vector search is cool until your agent starts
