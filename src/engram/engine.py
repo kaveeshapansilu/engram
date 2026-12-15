@@ -294,6 +294,38 @@ class Engram:
         """Check that the database connection still answers a query."""
         return self._db.ping()
 
+    def backup(self, destination: str | Path) -> Path:
+        """Write a consistent snapshot with SQLite's online backup API.
+
+        The snapshot includes committed WAL content and does not need writers to
+        stop. The destination must not exist, so a typo cannot clobber a file.
+        Restoring is a file swap while no process has the database open.
+        """
+        target_path = Path(destination).expanduser()
+        if self._db.path != ":memory:":
+            source_path = Path(self._db.path)
+            if target_path.resolve() == source_path.resolve():
+                raise InvalidInputError("backup destination is the live database")
+        if target_path.exists():
+            raise InvalidInputError(f"backup destination already exists: {target_path}")
+        if target_path.is_dir():
+            raise InvalidInputError(f"backup destination is a directory: {target_path}")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target = sqlite3.connect(str(target_path))
+        try:
+            with self._db.read() as conn:
+                conn.backup(target)
+        except sqlite3.Error as exc:
+            target.close()
+            target_path.unlink(missing_ok=True)
+            raise StorageError(f"backup failed: {exc}") from exc
+        except BaseException:
+            target.close()
+            target_path.unlink(missing_ok=True)
+            raise
+        target.close()
+        return target_path
+
     def close(self) -> None:
         self._db.close()
 

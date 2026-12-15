@@ -195,6 +195,15 @@ def _maintenance(engram: Engram, args: argparse.Namespace) -> int:
     return 0
 
 
+def _backup(engram: Engram, args: argparse.Namespace) -> int:
+    path = engram.backup(args.to)
+    if args.json:
+        _json({"backup": str(path), "bytes": path.stat().st_size})
+    else:
+        print(path)
+    return 0
+
+
 def _context(engram: Engram, args: argparse.Namespace) -> int:
     counter = (
         CallableTokenCounter(
@@ -317,6 +326,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--protect-kind", action="append", choices=[k.value for k in MemoryKind]
     )
     maintenance.set_defaults(handler=_maintenance)
+
+    backup = sub.add_parser("backup", help="write a consistent SQLite snapshot")
+    backup.add_argument("--to", required=True, help="destination path; must not exist")
+    backup.set_defaults(handler=_backup)
 
     context = sub.add_parser("context", help="pack a token-budgeted context block")
     context.add_argument("query")

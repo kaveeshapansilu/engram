@@ -139,3 +139,21 @@ def test_cli_maintenance_is_a_dry_run_by_default(
     report = json.loads(capsys.readouterr().out)
     assert report["dry_run"] is True
     assert report["proposals"] == []
+
+
+def test_cli_backup_writes_a_restorable_snapshot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from engram import Engram
+
+    db = _db(tmp_path)
+    assert _remember(db) == 0
+    capsys.readouterr()
+    target = tmp_path / "snapshot.db"
+
+    code = main(["--db", db, "backup", "--to", str(target)])
+
+    assert code == 0
+    assert str(target) in capsys.readouterr().out
+    with Engram(target) as restored:
+        assert restored.stats("tenant-a").total == 1
