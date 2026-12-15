@@ -3774,12 +3774,19 @@ class Engram:
             depth=policy.dependency_depth,
             now=now,
         )
-        known = {candidate.memory.id for candidate in candidates}
+        # A parent that was recalled but lost the relevance or budget race still
+        # belongs in the block as support. Only a parent already selected as a
+        # recall item is a duplicate.
+        selected = {item.memory.id for item in package.items}
         dependencies = [
-            (memory, parent_id) for memory, parent_id in dependencies if memory.id not in known
+            (memory, parent_id) for memory, parent_id in dependencies if memory.id not in selected
         ]
         if not dependencies:
             return package
+        dependency_ids = {memory.id for memory, _ in dependencies}
+        candidates = [
+            candidate for candidate in candidates if candidate.memory.id not in dependency_ids
+        ]
         with self._db.read() as conn:
             evidence_map = self._evidence_map(
                 conn, tenant, [memory.id for memory, _ in dependencies]

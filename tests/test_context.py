@@ -616,3 +616,31 @@ def test_the_relevance_floor_does_not_drop_dependency_context() -> None:
 
     assert [item.memory.id for item in package.items] == ["mem-strong", "mem-parent"]
     assert package.dependency_items == 1
+
+
+def test_a_recalled_low_relevance_parent_still_joins_as_support(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    parent = engram.remember(
+        "tenant-a",
+        "Data team reviews night runs weekly",
+        source=source("data team review", source_id="parent"),
+    )
+    child = engram.remember(
+        "tenant-a",
+        "Importer ownership sits with the data team",
+        source=source("importer owner", source_id="child"),
+    )
+    engram.link("tenant-a", child.id, parent.id, relation="depends_on")
+
+    package = engram.assemble_context(
+        "tenant-a",
+        "importer data",
+        counter=CallableTokenCounter(_words, name="words"),
+        policy=ContextPolicy(max_tokens=300, min_relevance=1.0),
+    )
+
+    assert [item.memory.id for item in package.items] == [child.id, parent.id]
+    assert package.items[1].role == "dependency"
+    assert package.items[1].dependency_of == child.id
+    assert all(exclusion.memory_id != parent.id for exclusion in package.excluded)
