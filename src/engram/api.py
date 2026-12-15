@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from engram.context import (
     CallableTokenCounter,
@@ -461,17 +462,93 @@ def _install_routes(app: FastAPI) -> None:
         )
 
 
-def _install_middleware(app: FastAPI) -> None:
-    @app.middleware("http")
-    async def _request_limits(request: Request, call_next: Any) -> Any:
-        length = request.headers.get("content-length")
-        if length is not None:
+class BodyLimitMiddleware:
+    """Refuse oversized bodies based on the bytes actually received.
+
+    ``Content-Length`` is a hint, and a chunked request does not have one. This
+    middleware buffers the body up to the limit and replays it to the app, so a
+    lying or absent header cannot smuggle a larger body past the limit. It also
+    runs before authentication, which means an unauthenticated peer can make the
+    process buffer at most ``max_bytes`` and nothing more.
+    """
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int = MAX_REQUEST_BYTES) -> None:
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be positive")
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        declared = _declared_length(scope)
+        if declared is _INVALID_LENGTH:
+            await _plain_response(scope, receive, send, 400, "invalid content-length")
+            return
+        if declared is not None and declared > self.max_bytes:
+            await _plain_response(scope, receive, send, 413, "request body too large")
+            return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            body = message.get("body", b"")
+            total += len(body)
+            if total > self.max_bytes:
+                await _plain_response(scope, receive, send, 413, "request body too large")
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        buffered = b"".join(chunks)
+        replayed = False
+
+        async def replay() -> Message:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+_INVALID_LENGTH = -1
+
+
+def _declared_length(scope: Scope) -> int | None:
+    for name, value in scope.get("headers", ()):
+        if name.lower() == b"content-length":
             try:
-                declared = int(length)
-            except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
-            if declared > MAX_REQUEST_BYTES:
-                return JSONResponse(status_code=413, content={"detail": "request body too large"})
+                declared = int(value)
+            except (TypeError, ValueError):
+                return _INVALID_LENGTH
+            if declared < 0:
+                return _INVALID_LENGTH
+            return declared
+    return None
+
+
+async def _plain_response(
+    scope: Scope, receive: Receive, send: Send, status_code: int, detail: str
+) -> None:
+    response = JSONResponse(status_code=status_code, content={"detail": detail})
+    await response(scope, receive, send)
+
+
+def _install_middleware(app: FastAPI) -> None:
+    app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_REQUEST_BYTES)
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next: Any) -> Any:
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Cache-Control", "no-store")

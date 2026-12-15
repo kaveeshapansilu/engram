@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -240,3 +242,116 @@ def test_maintenance_defaults_to_a_dry_run(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert response.json()["dry_run"] is True
+
+
+def test_chunked_body_over_the_limit_is_refused(client: TestClient) -> None:
+    response = client.post(
+        "/v1/recall",
+        content=iter([b"x" * 200_000, b"x" * 200_000]),
+        headers={**_headers(TOKEN_A), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "request body too large"}
+
+
+def test_body_at_the_limit_is_still_accepted(client: TestClient) -> None:
+    body = b'{"query":"billing"}'
+    padded = body + b" " * (256_000 - len(body))
+
+    response = client.post(
+        "/v1/recall",
+        content=padded,
+        headers={**_headers(TOKEN_A), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+
+
+def _scope(*, headers: list[tuple[bytes, bytes]] | None = None, kind: str = "http") -> dict:
+    return {
+        "type": kind,
+        "method": "POST",
+        "path": "/echo",
+        "headers": headers or [],
+    }
+
+
+def _run_middleware(scope: dict, messages: list[dict], *, max_bytes: int = 8) -> list[dict]:
+    from engram.api import BodyLimitMiddleware
+
+    sent: list[dict] = []
+
+    async def app(scope: dict, receive: Any, send: Any) -> None:
+        message = await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": message["body"]})
+
+    async def receive() -> dict:
+        return messages.pop(0)
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    asyncio.run(BodyLimitMiddleware(app, max_bytes=max_bytes)(scope, receive, send))
+    return sent
+
+
+def test_middleware_counts_chunked_bytes_and_replays_them() -> None:
+    scope = _scope()
+    messages = [
+        {"type": "http.request", "body": b"abcd", "more_body": True},
+        {"type": "http.request", "body": b"efgh", "more_body": False},
+    ]
+
+    sent = _run_middleware(scope, messages, max_bytes=8)
+
+    assert sent[0]["status"] == 200
+    assert sent[1]["body"] == b"abcdefgh"
+
+
+def test_middleware_refuses_chunks_that_exceed_the_limit() -> None:
+    scope = _scope()
+    messages = [
+        {"type": "http.request", "body": b"abcd", "more_body": True},
+        {"type": "http.request", "body": b"efghi", "more_body": False},
+    ]
+
+    sent = _run_middleware(scope, messages)
+
+    assert sent[0]["status"] == 413
+
+
+def test_middleware_refuses_a_bad_content_length() -> None:
+    scope = _scope(headers=[(b"content-length", b"not-a-number")])
+
+    sent = _run_middleware(scope, [])
+
+    assert sent[0]["status"] == 400
+
+
+def test_middleware_drops_an_interrupted_request() -> None:
+    scope = _scope()
+    messages = [{"type": "http.disconnect"}]
+
+    sent = _run_middleware(scope, messages)
+
+    assert sent == []
+
+
+def test_middleware_ignores_non_http_scopes() -> None:
+    sent: list[dict] = []
+
+    async def app(scope: dict, receive: Any, send: Any) -> None:
+        await send({"type": "lifespan.startup.complete"})
+
+    async def receive() -> dict:
+        return {"type": "lifespan.startup"}
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    from engram.api import BodyLimitMiddleware
+
+    asyncio.run(BodyLimitMiddleware(app)(_scope(kind="lifespan"), receive, send))
+    assert sent == [{"type": "lifespan.startup.complete"}]
