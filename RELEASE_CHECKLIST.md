@@ -42,7 +42,7 @@ finished release.
 The release workflow is manual and runs against an existing annotated tag:
 
 ```bash
-gh workflow run release.yml --ref v0.3.0a1 -f version=0.3.0a1
+gh workflow run release.yml -f version=0.3.0a1
 ```
 
 It builds the wheel, sdist and `SHA256SUMS`, pushes
