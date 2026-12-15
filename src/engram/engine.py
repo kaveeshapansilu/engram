@@ -58,6 +58,8 @@ from engram.maintenance import (
     MaintenanceProposal,
     MaintenanceProposalStatus,
     MaintenanceReport,
+    MemoryAssessment,
+    MemoryHealth,
     RetentionPolicy,
     content_key,
     maintenance_idempotency_key,
@@ -1746,9 +1748,7 @@ class Engram:
     ) -> MaintenanceReport:
         """Generate reviewable maintenance items. Nothing changes unless applied."""
         tenant = self._tenant(tenant_id)
-        selected = policy if policy is not None else RetentionPolicy()
-        if not isinstance(selected, RetentionPolicy):
-            raise InvalidInputError("policy must be a RetentionPolicy")
+        selected = self._retention_policy(policy)
         if not isinstance(dry_run, bool):
             raise InvalidInputError("dry_run must be a boolean")
         actor = self._actor(actor)
@@ -2295,6 +2295,183 @@ class Engram:
                 created_at=now,
             )
         return restored
+
+    def assess(
+        self,
+        tenant_id: str,
+        memory_id: str,
+        *,
+        policy: RetentionPolicy | None = None,
+    ) -> MemoryAssessment:
+        """Score importance, freshness and support for one memory."""
+        tenant = self._tenant(tenant_id)
+        memory_id = self._memory_id(memory_id)
+        selected = self._retention_policy(policy)
+        with self._db.read() as conn:
+            row = self._fetch_memory_row(conn, tenant, memory_id)
+            if row is None:
+                raise NotFoundError(f"memory {memory_id!r} does not exist in tenant {tenant!r}")
+            memory = self._memory_from_row(row)
+            evidence = conn.execute(
+                "SELECT trust FROM evidence WHERE tenant_id = ? AND memory_id = ?",
+                (tenant, memory_id),
+            ).fetchall()
+        best_trust = "unknown"
+        if evidence:
+            best_trust = max(
+                (str(item["trust"]) for item in evidence),
+                key=lambda trust: TRUST_RANK.get(trust, 0),
+            )
+        protected, reasons = selected.protection(memory)
+        return MemoryAssessment(
+            memory_id=memory.id,
+            importance=memory.importance,
+            freshness=selected.freshness(memory, now=utc_now()),
+            evidence_count=len(evidence),
+            best_trust=best_trust,
+            access_count=memory.access_count,
+            protected=protected,
+            protection_reasons=reasons,
+        )
+
+    def health(
+        self,
+        tenant_id: str,
+        *,
+        policy: RetentionPolicy | None = None,
+    ) -> MemoryHealth:
+        """Cheap counts for the states maintenance is supposed to notice."""
+        tenant = self._tenant(tenant_id)
+        selected = self._retention_policy(policy)
+        now = utc_now()
+        with self._db.read() as conn:
+            status_rows = conn.execute(
+                "SELECT status, COUNT(*) AS count FROM memories "
+                "WHERE tenant_id = ? GROUP BY status",
+                (tenant,),
+            ).fetchall()
+            expired = conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM memories
+                WHERE tenant_id = ? AND status = 'active'
+                  AND expires_at IS NOT NULL AND expires_at <= ?
+                """,
+                (tenant, to_db_timestamp(now)),
+            ).fetchone()["count"]
+            stale = conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM memories AS m
+                WHERE m.tenant_id = ? AND m.status = 'active'
+                  AND EXISTS (
+                    SELECT 1 FROM memory_links AS l
+                    WHERE l.tenant_id = m.tenant_id AND l.from_id = m.id
+                      AND l.relation = 'depends_on'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM memory_links AS l
+                    JOIN memories AS p
+                      ON p.tenant_id = l.tenant_id AND p.id = l.to_id
+                    WHERE l.tenant_id = m.tenant_id AND l.from_id = m.id
+                      AND l.relation = 'depends_on' AND p.status = 'active'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM memory_links AS l
+                    JOIN memories AS s
+                      ON s.tenant_id = l.tenant_id AND s.id = l.from_id
+                    WHERE l.tenant_id = m.tenant_id AND l.to_id = m.id
+                      AND l.relation = 'supports' AND s.status = 'active'
+                  )
+                """,
+                (tenant,),
+            ).fetchone()["count"]
+            duplicate_groups = conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM (
+                    SELECT content_sha256, kind FROM memories
+                    WHERE tenant_id = ? AND status = 'active'
+                    GROUP BY content_sha256, kind HAVING COUNT(*) > 1
+                )
+                """,
+                (tenant,),
+            ).fetchone()["count"]
+            contradictions = conn.execute(
+                """
+                SELECT COUNT(*) AS count
+                FROM memory_links AS l
+                JOIN memories AS a ON a.tenant_id = l.tenant_id AND a.id = l.from_id
+                JOIN memories AS b ON b.tenant_id = l.tenant_id AND b.id = l.to_id
+                WHERE l.tenant_id = ? AND l.relation = 'contradicts'
+                  AND a.status = 'active' AND b.status = 'active'
+                """,
+                (tenant,),
+            ).fetchone()["count"]
+            maintenance_rows = conn.execute(
+                "SELECT status, COUNT(*) AS count FROM maintenance_proposals "
+                "WHERE tenant_id = ? GROUP BY status",
+                (tenant,),
+            ).fetchall()
+            active_rows = conn.execute(
+                "SELECT * FROM memories WHERE tenant_id = ? AND status = 'active'",
+                (tenant,),
+            ).fetchall()
+        statuses = {str(row["status"]): int(row["count"]) for row in status_rows}
+        maintenance_statuses = {str(row["status"]): int(row["count"]) for row in maintenance_rows}
+        protected_active = sum(
+            1 for row in active_rows if selected.protection(self._memory_from_row(row))[0]
+        )
+        return MemoryHealth(
+            total=sum(statuses.values()),
+            active=statuses.get(MemoryStatus.ACTIVE.value, 0),
+            expired_active=int(expired),
+            stale_dependents=int(stale),
+            duplicate_groups=int(duplicate_groups),
+            protected_active=protected_active,
+            pending_maintenance=maintenance_statuses.get(
+                MaintenanceProposalStatus.PENDING.value, 0
+            ),
+            stale_maintenance=maintenance_statuses.get(MaintenanceProposalStatus.STALE.value, 0),
+            unresolved_contradictions=int(contradictions),
+        )
+
+    def run_maintenance(
+        self,
+        tenant_id: str,
+        *,
+        policy: RetentionPolicy | None = None,
+        dry_run: bool = True,
+        actor: str = "api",
+    ) -> MaintenanceReport:
+        """One bounded maintenance pass. Dry run unless the caller opts out.
+
+        There is no scheduler and no background thread. A caller that wants
+        periodic maintenance runs this method on its own schedule.
+        """
+        selected = self._retention_policy(policy)
+        report = self.generate_maintenance_proposals(
+            tenant_id,
+            policy=selected,
+            dry_run=dry_run,
+            actor=actor,
+        )
+        if dry_run:
+            return report
+        applied: list[MaintenanceProposal] = []
+        errors: list[str] = []
+        for proposal in report.proposals[: selected.max_actions]:
+            try:
+                application = self.apply_maintenance_proposal(tenant_id, proposal.id, actor=actor)
+            except (ConflictError, InvalidStateError) as exc:
+                errors.append(f"{proposal.id}: {type(exc).__name__}")
+                continue
+            applied.append(application.proposal)
+        return report.model_copy(update={"applied": tuple(applied), "errors": tuple(errors)})
+
+    def _retention_policy(self, policy: RetentionPolicy | None) -> RetentionPolicy:
+        if policy is None:
+            return RetentionPolicy()
+        if not isinstance(policy, RetentionPolicy):
+            raise InvalidInputError("policy must be a RetentionPolicy")
+        return policy
 
     def _apply_decision_in_conn(
         self,

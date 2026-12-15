@@ -329,6 +329,93 @@ def test_summaries_are_not_summarized_again(engram: Engram, source: Callable[...
     assert again.generated == 0
 
 
+def test_health_reports_the_states_maintenance_cares_about(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "Expired note",
+        source=source("expired"),
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    engram.remember("tenant-a", "Duplicate fact", source=source("dup-one"))
+    engram.remember("tenant-a", "Duplicate fact", source=source("dup-two"))
+    parent = engram.remember("tenant-a", "Parent", source=source("parent"))
+    child = engram.remember("tenant-a", "Child", source=source("child"))
+    engram.link("tenant-a", child.id, parent.id)
+    engram.invalidate("tenant-a", parent.id, reason="gone", cascade=False)
+    engram.remember("tenant-a", "Important fact", source=source("important"), importance=0.9)
+
+    health = engram.health("tenant-a")
+
+    assert health.expired_active == 1
+    assert health.duplicate_groups == 1
+    assert health.stale_dependents == 1
+    assert health.protected_active == 1
+    assert health.active == 5
+
+
+def test_assess_reports_support_and_protection(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    memory = engram.remember(
+        "tenant-a",
+        "The billing database is in eu-west-1",
+        source=source("billing", kind="tool"),
+        importance=0.9,
+        occurred_at=datetime.now(UTC) - timedelta(days=10),
+    )
+    engram.attach_evidence("tenant-a", memory.id, source("billing again", kind="web"))
+
+    assessment = engram.assess("tenant-a", memory.id)
+
+    assert assessment.importance == 0.9
+    assert 0.0 < assessment.freshness < 1.0
+    assert assessment.evidence_count == 2
+    assert assessment.best_trust == "tool"
+    assert assessment.protected is True
+    assert "importance" in assessment.protection_reasons
+
+
+def test_run_maintenance_is_a_dry_run_by_default(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    engram.remember(
+        "tenant-a",
+        "Expired note",
+        source=source("expired"),
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+
+    preview = engram.run_maintenance("tenant-a")
+
+    assert preview.dry_run is True
+    assert preview.generated == 1
+    assert engram.maintenance_proposals("tenant-a") == []
+
+    applied = engram.run_maintenance("tenant-a", dry_run=False)
+
+    assert len(applied.applied) == 1
+    assert applied.errors == ()
+    assert engram.run_maintenance("tenant-a").generated == 0
+
+
+def test_maintenance_is_bounded_by_the_policy(
+    engram: Engram, source: Callable[..., Source]
+) -> None:
+    for index in range(3):
+        engram.remember(
+            "tenant-a",
+            f"Expired note {index}",
+            source=source(f"expired {index}"),
+            expires_at=datetime.now(UTC) - timedelta(days=1),
+        )
+
+    preview = engram.run_maintenance("tenant-a", policy=RetentionPolicy(max_actions=2))
+
+    assert preview.generated == 2
+
+
 def test_maintenance_respects_tenant_isolation(
     engram: Engram, source: Callable[..., Source]
 ) -> None:

@@ -145,6 +145,7 @@ class MaintenanceReport(BaseModel):
     items: tuple[MaintenanceItem, ...] = ()
     proposals: tuple[MaintenanceProposal, ...] = ()
     applied: tuple[MaintenanceProposal, ...] = ()
+    errors: tuple[str, ...] = ()
 
 
 class MaintenanceApplication(BaseModel):
