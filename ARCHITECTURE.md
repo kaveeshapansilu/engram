@@ -347,8 +347,14 @@ current row, the proposal becomes `stale` and a `ConflictError` is raised.
 Otherwise the decision becomes either a `contradicts` link, a supersession, or
 nothing for `consistent` and `insufficient_evidence`. Supersession reuses the
 same guards as the direct API: both sides active, winner not earlier, and the
-winner's trust and evidence count not weaker than the loser's. `reject_proposal()`
-requires a pending proposal and stores the reason.
+winner's best trust class and evidence count not weaker than the loser's.
+
+Decision confidence is provider self-report. It is stored on the proposal for
+inspection and is not a probability, an ordering guarantee or an apply threshold.
+Trust is categorical and lives on evidence, not on the memory row. Keeping the two
+separate is deliberate; a scalar that blends them would be easy to compute and
+hard to defend. `reject_proposal()` requires a pending proposal and stores the
+reason in an audited update.
 
 `explain()` returns the current row, evidence, every version, directional links,
 related proposals and recent audit events. It is a read model over existing rows,

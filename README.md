@@ -405,6 +405,12 @@ content. Applying an applied proposal is a no-op; rejecting one is a separate,
 audited operation. Supersession proposals must pass the same validity and support
 checks as `supersede()`. Ambiguous pairs stay pending.
 
+`confidence` is the provider's self-report. Engram stores it for review and does
+not treat it as a calibrated probability or an apply gate. `trust` is categorical
+(`user`, `tool`, `web`, `document`, `unknown`) and belongs to evidence. The
+supersession guard compares the winner's best trust class and evidence count with
+the loser's; it does not multiply the two into a fake posterior.
+
 `explain()` is the inspection path. It returns the evidence, versions, incoming
 and outgoing links, unresolved contradictions, related proposals and recent audit
 events for one memory. It reads existing rows and performs no inference.
