@@ -34,6 +34,46 @@ pull request. Compare against another framework only if both were run on the sam
 machine, with the same corpus, the same query set and the same result limit.
 Vendor benchmark numbers are not a substitute for that.
 
+## Evaluation suite
+
+`suite.py` runs the existing benchmarks plus a set of deterministic capability
+checks in one command. The checks assert that documented behaviour still happens:
+temporal filtering, contradiction resolution, dependency invalidation, evidence
+retention, maintenance, deletion, context packing, unanswerable queries and
+tenant isolation.
+
+```bash
+uv run python benchmarks/suite.py --quick
+uv run python benchmarks/suite.py --json > /tmp/engram-suite.json
+```
+
+The full run uses the default `bench.py` workload (1,000 writes, 100 queries).
+`--quick` uses 200 writes and 20 queries. The suite is a regression report, not a
+quality score. A failed check prints on its own; the numbers below it come from
+the named benchmarks.
+
+`tests/test_suite.py` runs only the capability checks so a broken invariant fails
+the normal test suite without paying for the write benchmark.
+
+### Splits and model runs
+
+The retrieval fixture separates tuning and evaluation queries. The context
+fixture has `dev` and `holdout` queries and reports each arm per split. Do not
+tune a threshold on the holdout rows and then report them as held out.
+
+Real-model evaluation is opt-in and is not part of `suite.py`:
+
+```bash
+uv sync --extra semantic
+uv run python benchmarks/retrieval_eval.py --providers lexical,hashing,semantic \
+    --model sentence-transformers/all-MiniLM-L6-v2 --allow-download
+```
+
+It downloads a model, uses local inference, and has not been run in this
+repository's default checks. There is no hosted-model evaluation, no paid
+inference and no LoCoMo or LongMemEval result. Treat the deterministic numbers as
+what they are: a regression net, not evidence about a model you have not tested.
+
 ## Retrieval quality evaluation
 
 `retrieval_eval.py` is a small, labeled evaluation of retrieval behaviour. It is

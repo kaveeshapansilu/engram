@@ -29,6 +29,7 @@ from typing import Any, cast
 
 from engram import (
     CallableReasoningProvider,
+    ConflictError,
     Engram,
     HeuristicReasoningProvider,
     ReasoningDecision,
@@ -412,11 +413,18 @@ def _run_proposals(engram: Engram, provider: CallableReasoningProvider) -> dict[
     report = engram.generate_reasoning_proposals("eval", provider=provider)
     generated_ms = (time.perf_counter() - started) * 1_000
     applied = 0
+    stale = 0
     supersessions = 0
     contradictions = 0
     started = time.perf_counter()
     for proposal in report.proposals:
-        application = engram.apply_proposal("eval", proposal.id)
+        try:
+            application = engram.apply_proposal("eval", proposal.id)
+        except ConflictError:
+            # Applying an earlier proposal can legitimately move a memory that a
+            # later proposal was generated from. Count it instead of hiding it.
+            stale += 1
+            continue
         applied += 1
         if application.resolution is not None:
             supersessions += 1
@@ -430,6 +438,7 @@ def _run_proposals(engram: Engram, provider: CallableReasoningProvider) -> dict[
         "proposed": report.proposed,
         "errors": list(report.errors),
         "applied": applied,
+        "stale": stale,
         "supersessions": supersessions,
         "contradictions_created": contradictions,
         "pending_after_apply": pending,
