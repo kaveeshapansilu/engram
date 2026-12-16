@@ -45,6 +45,12 @@ def _discover_migrations() -> list[Migration]:
     return migrations
 
 
+def latest_schema_version() -> int:
+    """Highest migration number bundled with this install."""
+    migrations = _discover_migrations()
+    return migrations[-1].version if migrations else 0
+
+
 class Database:
     """Owns one SQLite connection and serializes access to it.
 
