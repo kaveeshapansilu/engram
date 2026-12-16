@@ -8,6 +8,7 @@ dynamic = ["version"]
 description = "Local-first memory infrastructure for AI agents."
 readme = "README.md"
 requires-python = ">=3.12"
+authors = [{ name = "Kaveesha Pansilu", email = "pansilu@atla.foo" }]
 license = { text = "Apache-2.0" }
 license-files = ["LICENSE"]
 keywords = ["ai", "agents", "memory", "sqlite", "local-first"]
@@ -20,6 +21,15 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = ["pydantic>=2.10,<3"]
+
+[project.urls]
+Homepage = "https://github.com/kaveeshapansilu/engram"
+Repository = "https://github.com/kaveeshapansilu/engram"
+Documentation = "https://github.com/kaveeshapansilu/engram/blob/main/API.md"
+PyPI = "https://pypi.org/project/engram-local/"
+Issues = "https://github.com/kaveeshapansilu/engram/issues"
+Changelog = "https://github.com/kaveeshapansilu/engram/blob/main/CHANGELOG.md"
+Security = "https://github.com/kaveeshapansilu/engram/blob/main/SECURITY.md"
 
 [project.scripts]
 engram = "engram.cli:main"
