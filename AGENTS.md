@@ -101,7 +101,7 @@ framework unless both were run under equivalent conditions.
   license and third-party notices the project is required to keep.
 - Push each completed and verified milestone to the private `origin`. Do not
   force-push or rewrite published history.
-- The repository stays private unless the maintainer says otherwise.
+- The maintainer controls repository visibility.
 
 ## Ownership
 
@@ -115,9 +115,9 @@ The foundation engine, M1 hybrid retrieval, M2 evidence-backed extraction and
 ingestion, M3 temporal and reasoning layers, M4 maintenance, M5 context packing,
 M6 interfaces (CLI, HTTP service, MCP server, examples, container), M6.1 adapter
 hardening, M7 production essentials and M8 evaluation are implemented and tested.
-M9 packaging is prepared but not publishable: the `engram-local` distribution has
-an accepted pending PyPI trusted publisher but no published project, the
-real-model evaluation is one small local run, and there was no external security
-review. Nothing is published. A dashboard is not implemented.
+M9 alpha packaging is published: `engram-local` 0.3.0a2 is on PyPI with a GitHub
+pre-release and a private container image. The real-model evaluation is one small
+local run, and there was no external security review. A dashboard is not
+implemented.
 The vector scan is exact and intentionally unindexed. Check `ROADMAP.md` before
 starting work and update this file only when the invariants change.

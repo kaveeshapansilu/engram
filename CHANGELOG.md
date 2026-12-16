@@ -3,6 +3,25 @@
 All notable changes are recorded here. The format follows Keep a Changelog and
 the project uses semantic versioning once there is a stable public API.
 
+## Unreleased
+
+Developer experience and package metadata.
+
+### Added
+
+- `engram --version` and a custom `engram --help` screen with the ASCII mark
+  and first-run examples
+- `engram doctor`, a read-only runtime, SQLite, database, schema and optional
+  extra check with human and `--json` output
+- Package metadata for the author and project URLs
+
+### Changed
+
+- Human-readable `engram health` and `engram stats` output is aligned and uses
+  status indicators; `--json` output is unchanged
+- CLI colors are enabled only for capable terminals and respect `NO_COLOR` and
+  `TERM=dumb`
+
 ## 0.3.0a2 - 2026-12-15
 
 Distribution rename. No engine changes.

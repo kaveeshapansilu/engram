@@ -48,10 +48,9 @@ favorite programming language.
 This is an alpha release candidate, not a finished product. The core engine works
 and is covered by tests. Anything not listed here is not implemented yet. See
 [ROADMAP.md](ROADMAP.md) for the honest version and
-[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for what still blocks a publishable
-release. The distribution is named `engram-local`, with a pending PyPI trusted
-publisher accepted, but nothing has been published yet. The import package
-remains `engram`.
+[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for what still blocks a stable
+release. Alpha builds are published on PyPI as `engram-local`. The import
+package remains `engram`.
 
 Working now:
 
@@ -99,10 +98,15 @@ proposed, never applied silently.
 
 ## Install
 
-The package is not published yet. Install from a checkout:
+Pre-release builds are on PyPI:
 
 ```bash
-# from a checkout of the repository
+pip install --pre engram-local
+```
+
+From a checkout:
+
+```bash
 uv sync
 uv run python -c "import engram; print(engram.__version__)"
 ```
@@ -570,17 +574,24 @@ they are optional installs.
 tool: `--tenant` is trusted because the command runs with your OS permissions.
 
 ```bash
+engram --help
+engram --version
+engram --db ./memory.db doctor
 engram --db ./memory.db --tenant user:alice remember \
   "Billing deploys on Fridays" --source-id chat-1
 engram --db ./memory.db --tenant user:alice recall "billing deploy"
+engram --db ./memory.db --tenant user:alice health
 engram --db ./memory.db --tenant user:alice context "billing deploy" --budget 400
 engram --db ./memory.db --tenant user:alice maintenance --archive-after-days 90
 engram --db ./memory.db --tenant user:alice maintenance --archive-after-days 90 --apply
 engram --db ./memory.db backup --to ./engram-snapshot.db
 ```
 
-Add `--json` for machine-readable output. Maintenance is a dry run unless you
-pass `--apply`.
+`engram doctor` reports the version, Python, platform, SQLite, database
+readability, schema compatibility and optional extras. It is read-only: it does
+not create, migrate or download anything. Add `--json` for machine-readable
+output. Maintenance is a dry run unless you pass `--apply`. Colors turn off for
+pipes, redirected output, `NO_COLOR` and `TERM=dumb`.
 
 ### HTTP service
 

@@ -19,10 +19,11 @@ have measured otherwise.
 ## Install
 
 ```bash
-pip install "engram-local==0.3.0a2"  # not published yet
+pip install --pre engram-local
 ```
 
-Until the package is published, install from a checkout with `uv sync`. Extras:
+Extras are installable from PyPI with `pip install "engram-local[server]"` or
+from a checkout with `uv sync --extra server`:
 
 | Extra | Adds | Needed for |
 | --- | --- | --- |
@@ -33,6 +34,15 @@ Until the package is published, install from a checkout with `uv sync`. Extras:
 
 The base install is Pydantic and SQLite. Importing `engram` does not import
 FastAPI, MCP, numpy or a model runtime.
+
+## CLI
+
+The `engram` entry point is a local operator tool. `engram --help` lists the
+commands, `engram --version` prints the installed version, `engram doctor` runs
+read-only runtime and database diagnostics, and `engram health` shows expired,
+stale and duplicate counts for a tenant. Global flags (`--db`, `--tenant`,
+`--json`) go before the command. `--json` output is machine-readable and never
+contains color codes. See the README for examples.
 
 ## Opening a database
 

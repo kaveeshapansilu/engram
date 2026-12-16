@@ -306,7 +306,7 @@ Not done: LoCoMo, LongMemEval, hosted-model evaluation, a calibrated relevance
 threshold and an independent comparison against another framework. No model was
 run for this candidate.
 
-## M9: Alpha release candidate (prepared, not publishable)
+## M9: Alpha release (published, still experimental)
 
 - Version `0.3.0a2`, a changelog, public API docs, deployment and security docs,
   dependency attribution and a release checklist
@@ -315,10 +315,10 @@ run for this candidate.
 
 Acceptance: the candidate can be built, installed and exercised from an artifact.
 
-Blockers: the distribution is `engram-local` with an accepted pending PyPI trusted
-publisher, but it is not published; the local real-model evaluation is small; and
-there was no external security review. See `RELEASE_CHECKLIST.md`.
-The repository stays private and nothing was published.
+Published: `engram-local` 0.3.0a2 is on PyPI, tagged `v0.3.0a2`, with a private
+container image and a GitHub pre-release. Remaining blockers for a stable release:
+the local real-model evaluation is small, and there was no external security
+review. See `RELEASE_CHECKLIST.md`.
 
 ## Not planned
 
