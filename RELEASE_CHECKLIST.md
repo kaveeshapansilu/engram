@@ -1,6 +1,6 @@
 # Release checklist
 
-Alpha release candidate: `0.3.0a2`. Nothing here publishes a package, image or
+Alpha release candidate: `0.3.0a3`. Nothing here publishes a package, image or
 GitHub release. The maintainer owns those steps.
 
 ## Verdict
@@ -12,10 +12,10 @@ finished release.
 
 ## Blockers
 
-1. **Publishing is a manual step.** The distribution is `engram-local`, and
-   0.3.0a2 is published on PyPI. Future releases still require explicit
-   maintainer authorization. The import package, CLI, MCP entry point and
-   environment variables are unchanged.
+1. **Publishing is a manual step.** The distribution is `engram-local`.
+   Releases run the manual release workflow against an annotated tag and require
+   explicit maintainer authorization. The import package, CLI, MCP entry point
+   and environment variables are unchanged.
 2. **Real-model evaluation is thin.** A bounded local run exists: extraction,
    reasoning and context were measured against `mistral:latest` through Ollama.
    That is one small model on a small fixture. No hosted model, no embedding
@@ -42,7 +42,7 @@ finished release.
 The release workflow is manual and runs against an existing annotated tag:
 
 ```bash
-gh workflow run release.yml -f version=0.3.0a2
+gh workflow run release.yml -f version=0.3.0a3
 ```
 
 It builds the wheel, sdist and `SHA256SUMS`, pushes

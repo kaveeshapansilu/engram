@@ -4,7 +4,7 @@ name: release
 # builds and checks artifacts but never creates a release or pushes an image.
 # Run it from the default branch against an existing annotated tag:
 #
-#   gh workflow run release.yml -f version=0.3.0a2
+#   gh workflow run release.yml -f version=0.3.0a3
 #
 # The build and container jobs check out the tag, not the branch tip. PyPI
 # publishing stays off unless publish_pypi is explicitly true and the `pypi`
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without the leading v, for example 0.3.0a2"
+        description: "Version without the leading v, for example 0.3.0a3"
         required: true
         type: string
       prerelease:

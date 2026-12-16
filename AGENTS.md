@@ -115,7 +115,7 @@ The foundation engine, M1 hybrid retrieval, M2 evidence-backed extraction and
 ingestion, M3 temporal and reasoning layers, M4 maintenance, M5 context packing,
 M6 interfaces (CLI, HTTP service, MCP server, examples, container), M6.1 adapter
 hardening, M7 production essentials and M8 evaluation are implemented and tested.
-M9 alpha packaging is published: `engram-local` 0.3.0a2 is on PyPI with a GitHub
+M9 alpha packaging is published: `engram-local` 0.3.0a3 is on PyPI with a GitHub
 pre-release and a private container image. The real-model evaluation is one small
 local run, and there was no external security review. A dashboard is not
 implemented.

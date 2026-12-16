@@ -3,9 +3,9 @@
 All notable changes are recorded here. The format follows Keep a Changelog and
 the project uses semantic versioning once there is a stable public API.
 
-## Unreleased
+## 0.3.0a3 - 2026-12-16
 
-Developer experience and package metadata.
+Developer experience and package metadata. No memory engine changes.
 
 ### Added
 
@@ -21,6 +21,8 @@ Developer experience and package metadata.
   status indicators; `--json` output is unchanged
 - CLI colors are enabled only for capable terminals and respect `NO_COLOR` and
   `TERM=dumb`
+- Documentation now reflects the published alpha on PyPI instead of describing
+  the package as unpublished
 
 ## 0.3.0a2 - 2026-12-15
 

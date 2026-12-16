@@ -308,14 +308,14 @@ run for this candidate.
 
 ## M9: Alpha release (published, still experimental)
 
-- Version `0.3.0a2`, a changelog, public API docs, deployment and security docs,
+- Version `0.3.0a3`, a changelog, public API docs, deployment and security docs,
   dependency attribution and a release checklist
 - Build-only release workflow with wheel and sdist checks, no publishing
 - Clean-install tests for the base wheel, the extras and the sdist
 
 Acceptance: the candidate can be built, installed and exercised from an artifact.
 
-Published: `engram-local` 0.3.0a2 is on PyPI, tagged `v0.3.0a2`, with a private
+Published: `engram-local` 0.3.0a3 is on PyPI, tagged `v0.3.0a3`, with a private
 container image and a GitHub pre-release. Remaining blockers for a stable release:
 the local real-model evaluation is small, and there was no external security
 review. See `RELEASE_CHECKLIST.md`.
